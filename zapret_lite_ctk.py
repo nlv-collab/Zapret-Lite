@@ -1,20 +1,17 @@
-﻿# -*- coding: utf-8 -*-
-"""Zapret Lite — современный минималистичный интерфейс в стиле Windows 11 (CustomTkinter).
+# -*- coding: utf-8 -*-
+"""Zapret Lite 1.7.0 — современный минималистичный интерфейс в стиле Windows 11 (CustomTkinter).
 
-Демонстрационная версия интерфейса с тестовыми данными:
+Рабочая версия: интерфейс связан с реальным движком zapret 2.0.0 (winws2).
   * безрамочное окно со скруглёнными углами, перетаскивание за шапку;
   * вкладки «Обход», «Домены», «Журнал»;
   * карточка статуса, карточка Discord, список стратегий с фильтром и бейджами;
-  * всплывающие подсказки, контекстное меню папки стратегий, трей;
-  * рабочая смена светлой и тёмной темы.
+  * запуск/остановка winws2, автоподбор, переключение двойным кликом, Boost;
+  * выбор папки стратегий, трей, автовосстановление при падении winws2.
 
-Запуск:
+Запуск из исходников (рядом должна лежать папка source/zapret_lite.py):
     pip install customtkinter pillow pystray
     python zapret_lite_ctk.py
-
-Данные (стратегии, статусы, журнал) — тестовые; winws2 не запускается.
 """
-
 from __future__ import annotations
 
 import ctypes
@@ -30,7 +27,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import tkinter as tk
-from tkinter import filedialog
+from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
@@ -46,8 +43,30 @@ except Exception:  # noqa: BLE001
     TRAY_AVAILABLE = False
 
 
+def _load_backend():
+    """Подключает рабочий backend Zapret Lite (source/zapret_lite.py)."""
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        base = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+        candidates += [base / "source", base]
+    else:
+        here = Path(__file__).resolve().parent
+        candidates += [here / "source", here]
+    for folder in candidates:
+        if (folder / "zapret_lite.py").is_file():
+            sp = str(folder)
+            if sp not in sys.path:
+                sys.path.insert(0, sp)
+            break
+    import zapret_lite as backend  # noqa: PLC0415
+    return backend
+
+
+core = _load_backend()
+
+
 APP_TITLE = "Zapret Lite"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.0"
 WINWS_NAME = "winws2"
 GITHUB_URL = "https://github.com/nlv-collab/Zapret-Lite"
 
@@ -62,15 +81,10 @@ INFO_TEXT = (
     "• YouTube, Twitch, Instagram и билды Deadlock — всегда\n"
     "• Discord — по переключателю\n"
     "• Boost-домены — на вкладке «Домены»\n\n"
-    "В этой версии — демонстрационный интерфейс с тестовыми данными."
+    "Версия 1.7.0: интерфейс управляет настоящим winws2."
 )
 
-BUILTIN_DEADLOCK = (
-    "builds.braydendwyer.com",
-    "relay.blackmore.academy",
-    "relay-data.blackmore.academy",
-    "builds.blackmore.academy",
-)
+BUILTIN_DEADLOCK = tuple(core.DEADLOCK_DOMAINS)
 
 THEMES: dict[str, dict[str, str]] = {
     "dark": {
@@ -384,9 +398,13 @@ class ZapretApp(ctk.CTk):
     """Демонстрационное окно Zapret Lite в стиле Windows 11."""
 
     def __init__(self) -> None:
-        ctk.set_appearance_mode("dark")
+        self.cfg = core.load_config()
+        theme = self.cfg.get("theme", "dark")
+        if theme not in THEMES:
+            theme = "dark"
+        ctk.set_appearance_mode(theme)
         ctk.set_default_color_theme("blue")
-        super().__init__(fg_color=THEMES["dark"]["bg"])
+        super().__init__(fg_color=THEMES[theme]["bg"])
         self.title(APP_TITLE)
         self.geometry(f"{WINDOW_W}x{WINDOW_H}")
         self.minsize(WINDOW_W, WINDOW_H)
@@ -394,11 +412,10 @@ class ZapretApp(ctk.CTk):
         self.overrideredirect(True)
         self._center_window()
 
-        self.theme = "dark"
+        self.theme = theme
         self.pal = THEMES[self.theme]
         self._font_refs: list[ctk.CTkFont] = []
         self._fonts = self._make_fonts()
-        self._load_demo_data()
 
         self._tip_window: ctk.CTkToplevel | None = None
         self._tip_holder: ctk.CTkFrame | None = None
@@ -410,36 +427,72 @@ class ZapretApp(ctk.CTk):
         self._drag_dy = 0
         self._minimized = False
         self._quitting = False
+        self._pending_quit = False
         self._hidden_in_tray = False
         self.tray_icon = None
+        self._tray_hint_shown = False
         self._tray_queue: queue.Queue[str] = queue.Queue()
+        self._events: queue.Queue = queue.Queue()
+        self._cancel = threading.Event()
+        self._recovery_times: list[float] = []
+        self._last_running = False
         self.auto_after: str | None = None
         self.auto_busy = False
+        self.busy = False
+        self.busy_name: str | None = None
+        self.busy_status = ""
+        self.busy_sub = ""
+        self.crashed = False
+        self._auto_recovery = False
+        self._tick_job = None
 
+        self._load_state()
         self._build_ui()
+        self._init_tray()
         self.protocol("WM_DELETE_WINDOW", self.quit_app)
         self.bind("<Escape>", lambda _e: self._close_popup(), add="+")
         self.bind_all("<Button-1>", self._global_click, add="+")
         self.after(80, self._apply_window_shape)
         self.after(150, self._poll_tray_queue)
-
+        self.after(500, self._tick)
+        self.after(400, self._startup_checks)
     # ------------------------------------------------------------------ данные
 
-    def _load_demo_data(self) -> None:
-        self.strategies: list[Strategy] = [Strategy(s.name, s.ok, s.ms, s.tested) for s in TEST_STRATEGIES]
-        self.selected_id = "FAKE TLS AUTO ALT"
+    def _load_state(self) -> None:
+        """Загружает реальные настройки, стратегии и статусы из backend."""
+        root = self.cfg.get("root") or ""
+        self.root_path: Path | None = Path(root) if root and core.is_zapret_root(Path(root)) else None
+        tdir = self.cfg.get("strategies_dir") or ""
+        self.templates_dir: Path | None = Path(tdir) if tdir and core.is_strategies_dir(Path(tdir)) else None
+        self.names = self._strategy_names_for(self.templates_dir, self.root_path)
+        if not self.names:
+            self.templates_dir = None
+            self.names = self._strategy_names_for(None, self.root_path)
+        self.cfg["strategies_dir"] = str(self.templates_dir) if self.templates_dir else ""
+        self.strategies: list[Strategy] = self._build_strategy_list(self.names, self.cfg.get("strategy_status") or {})
+        if self.cfg.get("strategy") not in self.names:
+            self.cfg["strategy"] = self.names[0]
+        if self.cfg.get("last_good") not in self.names:
+            self.cfg["last_good"] = self.cfg["strategy"]
+        self.selected_id = self.cfg["strategy"]
         self.running = False
-        self.discord_on = False
+        self.discord_on = bool(self.cfg.get("discord_enabled", False))
         self.only_working = False
         self.active_tab = "Обход"
-        self.boost_domains: list[str] = ["example.com"]
-        self.logs: list[str] = [
-            "[03:14:02] Zapret Lite запущен (демо-режим, тестовые данные).",
-            "[03:14:03] Проверка стратегий: 11 из 24 работают.",
-            "[03:14:03] Выбрана стратегия: FAKE TLS AUTO ALT.",
-            "[03:14:04] Discord не обрабатывается Zapret — трафик идёт через GearUP.",
-        ]
-
+        self.boost_domains: list[str] = list(self.cfg.get("boost_domains") or [])
+        self.logs: list[str] = []
+        self._last_running = False
+        self.crashed = False
+        self.busy = False
+        self.busy_name = None
+        self.auto_busy = False
+        self._make_engine()
+        self._log(f"Zapret Lite {APP_VERSION} запущен.")
+        self._log(f"Папка стратегий: {self.templates_dir or 'встроенные'} ({len(self.names)} шт.).")
+        if self.root_path is not None:
+            self._log(f"Папка zapret: {self.root_path}")
+        else:
+            self._log("Папка zapret не найдена — выберите её кнопкой с папкой или нажмите «Автоподбор» после выбора.")
     def _make_fonts(self) -> dict[str, ctk.CTkFont]:
         specs = {
             "title": (18, "bold"),
@@ -924,10 +977,19 @@ class ZapretApp(ctk.CTk):
         self.row_widgets = {}
         working_count = sum(1 for s in self.strategies if s.ok)
         self.strat_title.configure(text=f"Стратегии ({working_count} рабочих)")
-        rows = [s for s in self.strategies if (not self.only_working or s.ok)]
+        ordered = sorted(
+            self.strategies,
+            key=lambda s: (0 if s.sid == self.selected_id else 1, 0 if s.ok else 1),
+        )
+        rows = [s for s in ordered if (not self.only_working or s.ok)]
+        if not rows:
+            ctk.CTkLabel(
+                self.strat_scroll,
+                text="Пока нет проверенных рабочих стратегий — нажмите «⚡ Автоподбор».",
+                font=self._fonts["small"], text_color=p["muted"], anchor="w",
+            ).pack(anchor="w", padx=10, pady=12)
         for s in rows:
             self._make_strategy_row(s)
-
     def _make_strategy_row(self, s: Strategy) -> None:
         p = self.pal
         selected = s.sid == self.selected_id
@@ -956,14 +1018,21 @@ class ZapretApp(ctk.CTk):
         )
         name.grid(row=0, column=1, sticky="w", padx=(0, 8), pady=3)
 
+        running_here = bool(self.running and self.cfg.get("strategy") == s.sid)
+        if running_here:
+            name.configure(text=f"{s.name}  ·  запущена")
         if s.ok:
             badge_text = f"{(s.ms or 0) / 1000:.1f} с"
             badge_fg, badge_color = p["green_bg"], p["green"]
-            tip_text = f"Проверена: {s.tested} · {(s.ms or 0) / 1000:.1f} с"
-        else:
+            tip_text = f"Проверена: {s.tested or '—'} · {(s.ms or 0) / 1000:.1f} с"
+        elif s.tested:
             badge_text = "Ошибка"
             badge_fg, badge_color = p["red_bg"], p["red"]
             tip_text = f"Проверена: {s.tested} · не работает"
+        else:
+            badge_text = "—"
+            badge_fg, badge_color = p["button2"], p["muted"]
+            tip_text = "Ещё не проверялась · нажмите «⚡ Автоподбор»"
         try:
             bw = max(54, int(self._fonts["badge"].measure(badge_text)) + 24)
         except Exception:
@@ -988,82 +1057,128 @@ class ZapretApp(ctk.CTk):
                 pass
             w.bind("<Button-1>", lambda _e, sid=s.sid: self._select_strategy(sid), add="+")
             w.bind("<Double-Button-1>", lambda _e, sid=s.sid: self._launch_strategy(sid), add="+")
-
     def _select_strategy(self, sid: str) -> None:
-        if self.auto_busy or sid == self.selected_id:
+        if self.busy or sid == self.selected_id:
+            return
+        if not any(s.sid == sid for s in self.strategies):
             return
         self.hide_tooltip()
         self.selected_id = sid
+        if not self.running:
+            self.cfg["strategy"] = sid
+            self._save_cfg()
+            self._log(f"Выбрана стратегия: {self.strategy().name}.")
         self._refresh_strategies()
         self._refresh_status_ui()
-
     def _launch_strategy(self, sid: str) -> None:
-        if self.auto_busy:
+        if self.busy:
+            return
+        if not any(s.sid == sid for s in self.strategies):
             return
         self.hide_tooltip()
-        if any(s.sid == sid for s in self.strategies):
-            was_running = self.running
-            self.selected_id = sid
-            self.running = True
-            name = self.strategy().name
-            if was_running:
-                self._log(f"Переключение на стратегию: {name} (демо).")
-            else:
-                self._log(f"Запуск обхода: {name} (демо).")
+        if self.engine is None or self.root_path is None:
+            msg = "Папка zapret не найдена. Выберите её кнопкой с папкой (📁)."
+            self._log(msg)
+            self._show_warning(msg)
+            return
+        self.selected_id = sid
+        self.cfg["strategy"] = sid
+        self._save_cfg()
+        if self.running:
+            self._log(f"Переключение на стратегию: {self.strategy().name}.")
             self._refresh_strategies()
             self._refresh_status_ui()
-
+            self._begin_restart(sid)
+        else:
+            self._refresh_strategies()
+            self._refresh_status_ui()
+            self._begin_start()
     def _on_main_click(self) -> None:
-        if self.auto_busy:
+        if self.busy:
             return
         self.hide_tooltip()
-        if self.running:
-            self.running = False
-            self._log("Обход остановлен (демо).")
+        if self._engine_running():
+            self._begin_stop()
         else:
-            self.running = True
-            self._log(f"Обход запущен: {self.strategy().name} (демо).")
-        self._refresh_status_ui()
-
+            self._begin_start()
     def _on_auto_click(self) -> None:
-        if self.auto_busy:
-            return
         self.hide_tooltip()
-        self.auto_busy = True
-        self._log("Автоподбор: ищу рабочую стратегию…")
-        self._refresh_status_ui()
-        self.auto_after = self.after(1100, self._finish_auto)
-
-    def _finish_auto(self) -> None:
-        self.auto_after = None
-        if not self.winfo_exists():
+        if self.busy:
+            if self.busy_name == "auto":
+                if not self._cancel.is_set():
+                    self._cancel.set()
+                    self._log("Отмена автовосстановления…" if self._auto_recovery else "Отмена автоподбора…")
+                    self._refresh_status_ui()
             return
-        self.auto_busy = False
-        working = [s for s in self.strategies if s.ok]
-        if working:
-            best = min(working, key=lambda s: (s.ms if s.ms is not None else 999999))
-            self.selected_id = best.sid
-            self.running = True
-            self._log(f"Автоподбор выбрал: {best.name} ({(best.ms or 0) / 1000:.1f} с).")
-        else:
-            self._log("Автоподбор: рабочих стратегий нет.")
-        self._refresh_strategies()
-        self._refresh_status_ui()
-
+        if self.engine is None or self.root_path is None:
+            msg = "Папка zapret не найдена. Выберите её кнопкой с папкой (📁)."
+            self._log(msg)
+            self._show_warning(msg)
+            return
+        if not self._official_prompt():
+            return
+        self.cfg["discord_enabled"] = self.discord_on
+        self._save_cfg()
+        self._start_auto_select(recovery=False)
+    def _finish_auto(self) -> None:
+        # Демо-таймер из версии 1.6.0 больше не используется.
+        self.auto_after = None
     def _refresh_status_ui(self) -> None:
         if not hasattr(self, "main_btn") or not self.main_btn.winfo_exists():
             return
         p = self.pal
-        self.strategy_label.configure(text=self.strategy().name)
-        if self.auto_busy:
+        if hasattr(self, "engine"):
+            self.running = self._engine_running()
+        try:
+            self.strategy_label.configure(text=self._display_strategy_name())
+        except Exception:
+            pass
+        if hasattr(self, "discord_switch"):
+            try:
+                if bool(self.discord_switch.get()) != bool(self.discord_on):
+                    self.discord_switch.set(self.discord_on, animate=False)
+            except Exception:
+                pass
+        if hasattr(self, "folder_btn"):
+            try:
+                self.folder_btn.configure(
+                    state="disabled" if self.busy else "normal",
+                    fg_color=p["button2"], hover_color=p["button2_hover"], text_color=p["text"],
+                )
+            except Exception:
+                pass
+        if self.busy:
             self.dot_label.configure(text_color=p["accent"])
-            self.status_label.configure(text="Подбор…", text_color=p["text"])
+            self.status_label.configure(text=self.busy_status or "Подождите…", text_color=p["text"])
             self.main_btn.configure(
                 state="disabled", text="▶ Запустить", fg_color=p["accent"],
                 hover_color=p["accent_hover"], text_color=p["accent_text"],
                 text_color_disabled=p["faint"],
             )
-            self.auto_btn.configure(text="Подбор…", state="disabled", text_color_disabled=p["faint"])
+            if self.busy_name == "auto":
+                cancelling = self._cancel.is_set()
+                self.auto_btn.configure(
+                    text="Отмена…" if cancelling else "Отмена",
+                    state="normal" if not cancelling else "disabled",
+                    fg_color=p["button2"], hover_color=p["button2_hover"], text_color=p["text"],
+                    text_color_disabled=p["faint"],
+                )
+            else:
+                self.auto_btn.configure(
+                    text="⚡ Автоподбор", state="disabled", fg_color="transparent",
+                    hover_color=p["hover"], text_color=p["muted"], text_color_disabled=p["faint"],
+                )
+        elif self.crashed and not self.running:
+            self.dot_label.configure(text_color=p["red"])
+            self.status_label.configure(text="Обход остановился", text_color=p["text"])
+            self.main_btn.configure(
+                state="normal", text="▶ Запустить", fg_color=p["accent"],
+                hover_color=p["accent_hover"], text_color=p["accent_text"],
+            )
+            self.auto_btn.configure(
+                text="⚡ Автоподбор", state="normal", fg_color="transparent",
+                hover_color=p["hover"], text_color=p["muted"],
+            )
         elif self.running:
             self.dot_label.configure(text_color=p["green"])
             self.status_label.configure(text="Работает", text_color=p["text"])
@@ -1071,7 +1186,10 @@ class ZapretApp(ctk.CTk):
                 state="normal", text="■ Остановить", fg_color=p["red_btn"],
                 hover_color=p["red_btn_hover"], text_color="#FFFFFF",
             )
-            self.auto_btn.configure(text="⚡ Автоподбор", state="normal")
+            self.auto_btn.configure(
+                text="⚡ Автоподбор", state="normal", fg_color="transparent",
+                hover_color=p["hover"], text_color=p["muted"],
+            )
         else:
             self.dot_label.configure(text_color=p["grey"])
             self.status_label.configure(text="Остановлено", text_color=p["text"])
@@ -1079,21 +1197,31 @@ class ZapretApp(ctk.CTk):
                 state="normal", text="▶ Запустить", fg_color=p["accent"],
                 hover_color=p["accent_hover"], text_color=p["accent_text"],
             )
-            self.auto_btn.configure(text="⚡ Автоподбор", state="normal")
-
+            self.auto_btn.configure(
+                text="⚡ Автоподбор", state="normal", fg_color="transparent",
+                hover_color=p["hover"], text_color=p["muted"],
+            )
     def _on_discord_switch(self) -> None:
+        if self.busy:
+            self._refresh_status_ui()
+            return
         value = bool(self.discord_switch.get())
         if value == self.discord_on:
             self._refresh_discord_ui()
             return
+        self.hide_tooltip()
         self.discord_on = value
+        self.cfg["discord_enabled"] = value
+        self._save_cfg()
         self._log(
-            "Discord: трафик обрабатывается Zapret (демо)."
+            "Discord: трафик обрабатывается Zapret."
             if value
-            else "Discord: трафик идёт через GearUP, Zapret его не трогает (демо)."
+            else "Discord: трафик идёт через GearUP, Zapret его не трогает."
         )
         self._refresh_discord_ui()
-
+        self._refresh_status_ui()
+        if self.running and self.engine is not None:
+            self._begin_restart(self.cfg.get("strategy") or self.selected_id)
     def _refresh_discord_ui(self) -> None:
         if not hasattr(self, "discord_sub") or not self.discord_sub.winfo_exists():
             return
@@ -1106,21 +1234,15 @@ class ZapretApp(ctk.CTk):
             self.discord_sub.configure(
                 text="Сейчас трафик идёт в обход Zapret (через GearUP)", text_color=p["muted"]
             )
-
     def _on_filter_switch(self) -> None:
         self.only_working = bool(self.filter_switch.get())
-        self._log(
-            "Фильтр: показаны только рабочие стратегии."
-            if self.only_working
-            else "Фильтр: показаны все стратегии."
-        )
+        self._refresh_strategies()
         if self.only_working and not self.strategy().ok:
             working = [s for s in self.strategies if s.ok]
             if working:
-                self.selected_id = working[0].sid
-                self._refresh_status_ui()
-        self._refresh_strategies()
-
+                self._log("Фильтр: показаны только рабочие стратегии.")
+            else:
+                self._log("Фильтр: рабочих стратегий пока нет — нажмите «⚡ Автоподбор».")
     # ------------------------------------------------------------ меню папки
 
     def _open_folder_menu(self) -> None:
@@ -1197,20 +1319,14 @@ class ZapretApp(ctk.CTk):
 
     def _folder_action(self, action: str) -> None:
         self._close_popup()
+        if self.busy:
+            return
         if action == "choose":
-            try:
-                chosen = filedialog.askdirectory(parent=self, title="Выберите папку стратегий zapret")
-            except Exception:
-                chosen = ""
-            if chosen:
-                self._log(f"Выбрана папка стратегий: {chosen} (демо: список не пересканируется).")
-            else:
-                self._log("Выбор папки отменён.")
+            self._choose_folder()
         elif action == "find":
-            self._log("Автопоиск: найдена папка zapret-discord-youtube-2.0.0 (демо).")
+            self._find_folder()
         elif action == "embedded":
-            self._log("Выбраны встроенные стратегии (24 шт., демо).")
-
+            self._use_embedded()
     # ------------------------------------------------------------- вкладка «Домены»
 
     def _build_domains_page(self) -> ctk.CTkFrame:
@@ -1302,8 +1418,10 @@ class ZapretApp(ctk.CTk):
             ).grid(row=0, column=1, sticky="e", padx=(0, 8), pady=3)
 
     def _on_add_boost(self) -> None:
+        if self.busy:
+            return
         raw = self.boost_entry.get()
-        host = normalize_domain(raw)
+        host = core.normalize_domain(raw)
         if not host:
             self._log("Boost: не удалось распознать адрес. Пример: example.com")
             try:
@@ -1321,10 +1439,13 @@ class ZapretApp(ctk.CTk):
             self.boost_entry.delete(0, "end")
             return
         self.boost_domains.append(host)
+        self.cfg["boost_domains"] = list(self.boost_domains)
+        self._save_cfg()
         self.boost_entry.delete(0, "end")
-        self._log(f"Добавлено в Boost: {host} (демо).")
+        self._log(f"Добавлено в Boost: {host}.")
         self._refresh_boost_rows()
-
+        if self.running and self.engine is not None:
+            self._begin_restart(self.cfg.get("strategy") or self.selected_id)
     def _reset_entry_border(self) -> None:
         try:
             if self.boost_entry.winfo_exists():
@@ -1333,11 +1454,16 @@ class ZapretApp(ctk.CTk):
             pass
 
     def _remove_boost(self, host: str) -> None:
+        if self.busy:
+            return
         if host in self.boost_domains:
             self.boost_domains.remove(host)
-            self._log(f"Удалено из Boost: {host}")
+            self.cfg["boost_domains"] = list(self.boost_domains)
+            self._save_cfg()
+            self._log(f"Удалено из Boost: {host}.")
             self._refresh_boost_rows()
-
+            if self.running and self.engine is not None:
+                self._begin_restart(self.cfg.get("strategy") or self.selected_id)
     # --------------------------------------------------------------- вкладка «Журнал»
 
     def _build_log_page(self) -> ctk.CTkFrame:
@@ -1411,10 +1537,18 @@ class ZapretApp(ctk.CTk):
             pass
 
     def _log(self, msg: str) -> None:
-        line = f"[{datetime.now():%H:%M:%S}] {msg}"
+        stamp = f"{datetime.now():%H:%M:%S}"
+        line = f"[{stamp}] {msg}"
         self.logs.append(line)
         if len(self.logs) > 500:
             self.logs = self.logs[-500:]
+        try:
+            log_dir = Path(core.LOG_DIR)
+            log_dir.mkdir(parents=True, exist_ok=True)
+            with open(log_dir / f"app-{datetime.now():%Y-%m-%d}.log", "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        except Exception:
+            pass
         if hasattr(self, "log_text") and self.log_text.winfo_exists():
             try:
                 self.log_text.configure(state="normal")
@@ -1423,7 +1557,6 @@ class ZapretApp(ctk.CTk):
                 self.log_text.configure(state="disabled")
             except Exception:
                 pass
-
     # -------------------------------------------------------------------- футер
 
     def _build_footer(self) -> None:
@@ -1451,15 +1584,16 @@ class ZapretApp(ctk.CTk):
     # ------------------------------------------------------------- тема и окно
 
     def toggle_theme(self) -> None:
+        self.hide_tooltip()
+        self._close_popup()
         self.theme = "light" if self.theme == "dark" else "dark"
         self.pal = THEMES[self.theme]
         ctk.set_appearance_mode(self.theme)
-        self.hide_tooltip()
-        self._close_popup()
+        self.cfg["theme"] = self.theme
+        self._save_cfg()
         self._build_ui()
         self._log("Тема: " + ("тёмная" if self.theme == "dark" else "светлая"))
         self.after(30, self._apply_window_shape)
-
     def minimize_window(self) -> None:
         """Сворачивает окно в панель задач; при восстановлении возвращает безрамочный вид."""
         self.hide_tooltip()
@@ -1497,7 +1631,10 @@ class ZapretApp(ctk.CTk):
     def _tray_image(self):
         if not TRAY_AVAILABLE:
             return None
-        candidates = [
+        candidates = []
+        if getattr(sys, "frozen", False):
+            candidates.append(Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / "app.ico")
+        candidates += [
             Path(__file__).resolve().parent / "source" / "app.ico",
             Path(__file__).resolve().parent / "app.ico",
         ]
@@ -1512,6 +1649,31 @@ class ZapretApp(ctk.CTk):
         draw.rounded_rectangle((4, 4, 60, 60), radius=14, fill=(76, 141, 255, 255))
         draw.polygon([(24, 18), (24, 46), (46, 32)], fill=(255, 255, 255, 255))
         return img
+    def _init_tray(self) -> None:
+        """Создаёт значок в трее (как в Zapret Lite 1.6.0), не скрывая окно."""
+        if not TRAY_AVAILABLE or self.tray_icon is not None:
+            return
+        try:
+            menu = pystray.Menu(
+                pystray.MenuItem(
+                    "Открыть Zapret Lite",
+                    lambda _icon, _item: self._tray_queue.put("show"),
+                    default=True,
+                ),
+                pystray.MenuItem(
+                    lambda _item: "Остановить обход" if self._engine_running() else "Запустить обход",
+                    lambda _icon, _item: self._tray_queue.put("toggle"),
+                ),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("Выход", lambda _icon, _item: self._tray_queue.put("quit")),
+            )
+            self.tray_icon = pystray.Icon("ZapretLiteCTK", self._tray_image(), APP_TITLE, menu)
+            threading.Thread(
+                target=self._run_tray, daemon=True, name="ZapretLiteCTKTray"
+            ).start()
+        except Exception as exc:  # noqa: BLE001
+            self.tray_icon = None
+            self._log(f"Трей недоступен: {exc}")
 
     def hide_to_tray(self) -> None:
         self.hide_tooltip()
@@ -1520,31 +1682,16 @@ class ZapretApp(ctk.CTk):
             self.minimize_window()
             self._log("Трей недоступен (pystray/Pillow) — окно свёрнуто в панель задач.")
             return
+        self._init_tray()
         if self.tray_icon is None:
-            try:
-                menu = pystray.Menu(
-                    pystray.MenuItem("Открыть Zapret Lite", lambda _icon, _item: self._tray_queue.put("show"), default=True),
-                    pystray.MenuItem("Выход", lambda _icon, _item: self._tray_queue.put("quit")),
-                )
-                self.tray_icon = pystray.Icon("ZapretLiteCTK", self._tray_image(), APP_TITLE, menu)
-                threading.Thread(
-                    target=self._run_tray, daemon=True, name="ZapretLiteCTKTray"
-                ).start()
-            except Exception as exc:  # noqa: BLE001
-                self.tray_icon = None
-                self.minimize_window()
-                self._log(f"Трей недоступен: {exc}")
-                return
+            self.minimize_window()
+            return
         self._hidden_in_tray = True
         self.withdraw()
-        self._log("Окно свёрнуто в трей (демо).")
-        try:
-            self.tray_icon.notify(
-                "Zapret Lite свёрнут в трей. Двойной клик по значку — открыть окно.", APP_TITLE
-            )
-        except Exception:
-            pass
-
+        self._log("Окно свёрнуто в трей.")
+        if not self._tray_hint_shown:
+            self._tray_hint_shown = True
+            self._notify("Zapret Lite работает в трее. Двойной клик по значку — открыть окно.")
     def _run_tray(self) -> None:
         try:
             if self.tray_icon is not None:
@@ -1558,17 +1705,32 @@ class ZapretApp(ctk.CTk):
                 cmd = self._tray_queue.get_nowait()
                 if cmd == "show":
                     self._restore_from_tray()
+                elif cmd == "toggle":
+                    self._restore_from_tray()
+                    self._tray_toggle_bypass()
                 elif cmd == "quit":
-                    self.quit_app()
+                    self.quit_app(force=True)
                     return
         except queue.Empty:
             pass
+        try:
+            while True:
+                callback = self._events.get_nowait()
+                try:
+                    callback()
+                except Exception:
+                    pass
+        except queue.Empty:
+            pass
+        if self._pending_quit and not self.busy:
+            self._pending_quit = False
+            self._quit_now()
+            return
         if not self._quitting:
             try:
-                self.after(150, self._poll_tray_queue)
+                self.after(100, self._poll_tray_queue)
             except Exception:
                 pass
-
     def _restore_from_tray(self) -> None:
         self._hidden_in_tray = False
         try:
@@ -1580,19 +1742,676 @@ class ZapretApp(ctk.CTk):
         except Exception:
             pass
 
-    def quit_app(self) -> None:
+    def quit_app(self, force: bool = False) -> None:
+        if self._quitting:
+            return
+        if self.busy:
+            self._pending_quit = True
+            if self.busy_name == "auto":
+                self._cancel.set()
+            self._log("Дожидаюсь завершения операции…")
+            return
+        if (
+            not force
+            and hasattr(self, "engine")
+            and self.engine is not None
+            and self.engine.is_running()
+        ):
+            try:
+                ok = messagebox.askyesno(
+                    APP_TITLE, "Остановить обход и закрыть Zapret Lite?", parent=self
+                )
+            except Exception:
+                ok = True
+            if not ok:
+                return
+        self._quit_now()
+
+    # ------------------------------------------------------ реальный движок
+
+    def _strategy_names_for(self, tdir: Path | None, root: Path | None) -> list[str]:
+        try:
+            names = list(core._valid_strategy_names(tdir, root))
+        except Exception:
+            names = []
+        if not names and tdir is None:
+            try:
+                names = list(core.template_filenames())
+            except Exception:
+                names = []
+        return names
+
+    def _build_strategy_list(self, names: list[str], status: dict) -> list[Strategy]:
+        result: list[Strategy] = []
+        for fn in names:
+            rec = status.get(fn) if isinstance(status, dict) else None
+            if isinstance(rec, dict):
+                ok = bool(rec.get("ok"))
+                ms = rec.get("ms")
+                tested = str(rec.get("tested") or "")
+            else:
+                ok, ms, tested = False, None, ""
+            result.append(Strategy(core.short_display_name(fn), ok, ms, tested, sid=fn))
+        return result
+
+    def _make_engine(self) -> None:
+        if self.root_path is not None:
+            self.engine = core.WinwsEngine(
+                self.root_path, log_cb=self._engine_log, templates_dir=self.templates_dir
+            )
+        else:
+            self.engine = None
+
+    def _engine_log(self, message: str) -> None:
+        try:
+            self._events.put(lambda m=message: self._log(f"winws2: {m}"))
+        except Exception:
+            pass
+
+    def _engine_running(self) -> bool:
+        try:
+            return bool(getattr(self, "engine", None) is not None and self.engine.is_running())
+        except Exception:
+            return False
+
+    def _display_strategy_name(self) -> str:
+        if self.running or self.crashed:
+            fn = self.cfg.get("strategy")
+            if fn:
+                return core.short_display_name(fn)
+        try:
+            return self.strategy().name
+        except Exception:
+            return "Стратегия не выбрана"
+
+    def _save_cfg(self) -> None:
+        try:
+            core.save_config(self.cfg)
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"Не удалось сохранить настройки: {exc}")
+
+    def _show_warning(self, text: str) -> None:
+        try:
+            messagebox.showwarning(APP_TITLE, text, parent=self)
+        except Exception:
+            pass
+
+    def _show_error(self, title: str, text: str) -> None:
+        try:
+            messagebox.showerror(title, text, parent=self)
+        except Exception:
+            pass
+
+    def _notify(self, text: str, title: str = APP_TITLE) -> None:
+        icon = getattr(self, "tray_icon", None)
+        if icon is not None:
+            try:
+                icon.notify(text, title)
+            except Exception:
+                pass
+
+    def _set_busy(self, name: str, status: str, sub: str) -> None:
+        self.busy = True
+        self.busy_name = name
+        self.busy_status = status
+        self.busy_sub = sub
+        self.auto_busy = name == "auto"
+        self._refresh_status_ui()
+
+    def _clear_busy(self) -> None:
+        self.busy = False
+        self.busy_name = None
+        self.busy_status = ""
+        self.busy_sub = ""
+        self.auto_busy = False
+        self._last_running = self._engine_running()
+
+    def _run_bg(self, work, on_ok, on_err) -> None:
+        def runner() -> None:
+            try:
+                result = work()
+            except Exception as exc:  # noqa: BLE001
+                self._events.put(lambda exc=exc: on_err(exc))
+            else:
+                self._events.put(lambda result=result: on_ok(result))
+
+        threading.Thread(target=runner, daemon=True, name="ZapretLiteWorker").start()
+
+    def _official_prompt(self) -> bool:
+        try:
+            running = bool(core.official_manager_running())
+        except Exception:
+            running = False
+        if not running:
+            return True
+        try:
+            ok = messagebox.askyesno(
+                APP_TITLE,
+                "Обнаружен официальный Zapret Manager.\n\n"
+                "Закрыть его, чтобы два менеджера не конфликтовали?",
+                parent=self,
+            )
+        except Exception:
+            ok = False
+        if not ok:
+            self._log("Запуск отменён: работает официальный Zapret Manager.")
+            return False
+        try:
+            core.stop_official_manager()
+            self._log("Официальный Zapret Manager закрыт.")
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"Не удалось закрыть официальный Zapret Manager: {exc}")
+            return False
+        return True
+
+    def _startup_checks(self) -> None:
+        if self._quitting:
+            return
+        try:
+            if core.official_manager_running():
+                self._log("Обнаружен официальный Zapret Manager — он может конфликтовать с Zapret Lite.")
+                self._official_prompt()
+        except Exception:
+            pass
+        self._last_running = self._engine_running()
+        self.running = self._last_running
+        self._refresh_strategies()
+        self._refresh_status_ui()
+
+    def _after_task(self) -> bool:
+        """Если пользователь закрыл окно во время операции — завершаем работу."""
+        if self._pending_quit:
+            self._pending_quit = False
+            self._quit_now()
+            return True
+        return False
+
+    def _begin_start(self, prompt: bool = True, kill_official: bool = False) -> None:
+        if self.busy:
+            return
+        if self.engine is None or self.root_path is None:
+            msg = "Папка zapret не найдена. Выберите её кнопкой с папкой (📁)."
+            self._log(msg)
+            self._show_warning(msg)
+            return
+        if prompt and not kill_official and not self._official_prompt():
+            return
+        sid = self.selected_id
+        if sid not in self.names:
+            sid = self.names[0]
+            self.selected_id = sid
+        self.cfg["strategy"] = sid
+        self.cfg["discord_enabled"] = self.discord_on
+        self._save_cfg()
+        discord = bool(self.discord_on)
+        boost = list(self.boost_domains)
+        engine = self.engine
+        name = core.short_display_name(sid)
+        self._set_busy("start", "Запуск…", name)
+
+        def work():
+            engine.start(sid, discord, boost)
+            return True
+
+        self._run_bg(
+            work,
+            lambda _r, sid=sid, name=name: self._start_done(sid, name),
+            lambda exc: self._task_error(exc, "Не удалось запустить обход"),
+        )
+
+    def _start_done(self, sid: str, name: str) -> None:
+        self._clear_busy()
+        if self._after_task():
+            return
+        self.crashed = False
+        self.running = self._engine_running()
+        if not self.running:
+            self._task_error(core.EngineError("winws2 завершился сразу после запуска"), "Не удалось запустить обход")
+            return
+        self._log(f"Обход запущен: {name} · Discord: {'вкл' if self.discord_on else 'выкл'}.")
+        self._refresh_strategies()
+        self._refresh_status_ui()
+
+    def _begin_stop(self) -> None:
+        if self.busy or self.engine is None:
+            return
+        self._log("Остановка обхода…")
+        self._set_busy("stop", "Остановка…", core.short_display_name(self.cfg.get("strategy") or self.selected_id))
+        engine = self.engine
+
+        def work():
+            engine.stop()
+            return True
+
+        self._run_bg(work, lambda _r: self._stop_done(), lambda exc: self._task_error(exc, "Не удалось остановить обход"))
+
+    def _stop_done(self) -> None:
+        self._clear_busy()
+        if self._after_task():
+            return
+        self.running = False
+        self.crashed = False
+        self._last_running = False
+        self._log("Обход остановлен.")
+        self._refresh_strategies()
+        self._refresh_status_ui()
+
+    def _begin_restart(self, sid: str | None = None) -> None:
+        if self.busy or self.engine is None:
+            return
+        sid = sid or self.cfg.get("strategy") or self.selected_id
+        if sid not in self.names:
+            return
+        self.cfg["strategy"] = sid
+        self.cfg["discord_enabled"] = self.discord_on
+        self._save_cfg()
+        self.selected_id = sid
+        discord = bool(self.discord_on)
+        boost = list(self.boost_domains)
+        engine = self.engine
+        name = core.short_display_name(sid)
+        self._set_busy("restart", "Переключение…", name)
+
+        def work():
+            engine.stop()
+            engine.start(sid, discord, boost)
+            return True
+
+        self._run_bg(
+            work,
+            lambda _r, sid=sid, name=name: self._restart_done(sid, name),
+            lambda exc: self._task_error(exc, "Не удалось переключить стратегию"),
+        )
+
+    def _restart_done(self, sid: str, name: str) -> None:
+        self._clear_busy()
+        if self._after_task():
+            return
+        self.crashed = False
+        self.running = self._engine_running()
+        if not self.running:
+            self._task_error(core.EngineError("winws2 завершился сразу после запуска"), "Не удалось переключить стратегию")
+            return
+        self._log(f"Стратегия переключена: {name} · Discord: {'вкл' if self.discord_on else 'выкл'}.")
+        self._refresh_strategies()
+        self._refresh_status_ui()
+
+    def _task_error(self, exc: Exception, title: str) -> None:
+        self._clear_busy()
+        if self._after_task():
+            return
+        self.running = self._engine_running()
+        self.crashed = False
+        self._log(f"{title}: {exc}")
+        self._refresh_status_ui()
+        self._show_error(title, str(exc))
+        self._notify(f"{title}. Откройте Zapret Lite.")
+
+    # ---------------------------------------------------- автоподбор стратегий
+
+    def _update_auto_progress(self, prefix: str, index: int, total: int, fn: str) -> None:
+        if self._quitting:
+            return
+        self.busy_sub = f"Проверено {index} из {total}: проверяю {core.short_display_name(fn)}"
+        self._log(f"{prefix}: проверяю {core.short_display_name(fn)} ({index + 1}/{total})…")
+        self._refresh_status_ui()
+
+    def _on_strategy_tested(self, prefix: str, fn: str, rec: dict) -> None:
+        if self._quitting:
+            return
+        self.cfg.setdefault("strategy_status", {})[fn] = rec
+        self._save_cfg()
+        for s in self.strategies:
+            if s.sid == fn:
+                s.ok = bool(rec.get("ok"))
+                s.ms = rec.get("ms")
+                s.tested = str(rec.get("tested") or "")
+                break
+        short = core.short_display_name(fn)
+        if rec.get("ok"):
+            self._log(f"{prefix}: {short} — работает ({(rec.get('ms') or 0) / 1000:.1f} с).")
+        else:
+            self._log(f"{prefix}: {short} — не работает.")
+        self._refresh_strategies()
+
+    def _start_auto_select(self, recovery: bool = False) -> None:
+        if self.busy or self.engine is None:
+            return
+        self._cancel = threading.Event()
+        self._auto_recovery = recovery
+        order = core.candidate_order(self.cfg, self.names)
+        crashed_strategy = self.cfg.get("strategy") if recovery else None
+        if recovery and crashed_strategy in order:
+            order = [x for x in order if x != crashed_strategy] + [crashed_strategy]
+        prefix = "Автовосстановление" if recovery else "Автоподбор"
+        self.cfg["discord_enabled"] = self.discord_on
+        self._save_cfg()
+        self._set_busy(
+            "auto",
+            "Автовосстановление…" if recovery else "Подбор стратегии…",
+            "Обход остановился — подбираю другую стратегию" if recovery else "Проверяю стратегии по очереди",
+        )
+        self._log(f"{prefix}: ищу рабочую стратегию…")
+        engine = self.engine
+        discord = bool(self.discord_on)
+        boost = list(self.boost_domains)
+        cancel = self._cancel
+        total = len(order)
+
+        def work():
+            engine.stop()
+            if cancel.is_set():
+                return None
+            if not core.base_internet_ok(4.0):
+                raise core.EngineError("Нет доступа в интернет (ya.ru не отвечает).")
+            for i, fn in enumerate(order):
+                if cancel.is_set():
+                    return None
+                self._events.put(lambda i=i, fn=fn: self._update_auto_progress(prefix, i, total, fn))
+                ok = False
+                ms = None
+                try:
+                    engine.start(fn, discord, boost)
+                    time.sleep(1.4)
+                    if not engine.is_running():
+                        raise core.EngineError("winws2 завершился сразу после запуска")
+                    if cancel.is_set():
+                        return None
+                    t0 = time.perf_counter()
+                    ok = bool(core.youtube_ok(3.2))
+                    ms = int((time.perf_counter() - t0) * 1000) if ok else None
+                except Exception:  # noqa: BLE001
+                    ok, ms = False, None
+                finally:
+                    try:
+                        engine.stop()
+                    except Exception:
+                        pass
+                rec = {"ok": bool(ok), "tested": time.strftime("%H:%M"), "ms": ms}
+                self._events.put(lambda fn=fn, rec=rec: self._on_strategy_tested(prefix, fn, rec))
+                if cancel.is_set():
+                    return None
+                if ok:
+                    return fn
+            return None
+
+        self._run_bg(
+            work,
+            lambda result: self._on_auto_done(result, recovery),
+            lambda exc: self._on_auto_error(exc, recovery),
+        )
+
+    def _on_auto_done(self, result: str | None, recovery: bool) -> None:
+        self._clear_busy()
+        if self._after_task():
+            return
+        cancelled = self._cancel.is_set()
+        if cancelled:
+            self.crashed = bool(recovery)
+            self.running = False
+            self._last_running = False
+            self._log("Автовосстановление отменено." if recovery else "Автоподбор отменён.")
+            if recovery:
+                self._notify("Автовосстановление отменено. Откройте Zapret Lite и нажмите «Запустить».")
+            self._refresh_status_ui()
+            return
+        if not result:
+            if recovery:
+                self.crashed = True
+                self.running = False
+                self._last_running = False
+                self._log("Автовосстановление не удалось: рабочая стратегия не найдена.")
+                self._notify("Не удалось восстановить обход. Откройте Zapret Lite и нажмите «Запустить».")
+                self._refresh_status_ui()
+            else:
+                self.crashed = False
+                self.running = False
+                self._last_running = False
+                self._log("Автоподбор: рабочая стратегия не найдена.")
+                self._refresh_status_ui()
+                self._show_warning(
+                    "Не удалось найти рабочую стратегию.\n"
+                    "Проверьте интернет и попробуйте ещё раз."
+                )
+            return
+        self.cfg["strategy"] = result
+        self.cfg["last_good"] = result
+        self._save_cfg()
+        self.selected_id = result
+        self.crashed = False
+        if self.only_working:
+            self.only_working = False
+            if hasattr(self, "filter_switch"):
+                try:
+                    self.filter_switch.deselect(animate=False)
+                except Exception:
+                    pass
+        short = core.short_display_name(result)
+        if recovery:
+            self._log(f"Автовосстановление: переключился на стратегию {short}.")
+            self._notify(f"Обход восстановлен: {short}")
+        else:
+            self._log(f"Автоподбор выбрал стратегию: {short}.")
+        self._refresh_strategies()
+        self._refresh_status_ui()
+        self._begin_start(prompt=False, kill_official=True)
+
+    def _on_auto_error(self, exc: Exception, recovery: bool) -> None:
+        self._clear_busy()
+        if self._after_task():
+            return
+        self.running = False
+        self._last_running = False
+        if recovery:
+            self.crashed = True
+            self._log(f"Автовосстановление не удалось: {exc}")
+            self._notify("Не удалось восстановить обход. Откройте Zapret Lite и нажмите «Запустить».")
+            self._refresh_status_ui()
+        else:
+            self.crashed = False
+            self._log(f"Автоподбор не удался: {exc}")
+            self._refresh_status_ui()
+            self._show_error("Автоподбор не удался", str(exc))
+
+    # ---------------------------------------------- падение winws2 и восстановление
+
+    def _can_auto_recover(self) -> bool:
+        now = time.monotonic()
+        self._recovery_times = [t for t in self._recovery_times if now - t < 600]
+        return len(self._recovery_times) < 3
+
+    def _tick(self) -> None:
+        try:
+            if self._quitting:
+                return
+            engine = getattr(self, "engine", None)
+            if engine is not None:
+                now = self._engine_running()
+                if self.busy:
+                    self._last_running = now
+                else:
+                    if self._last_running and not now and not self.crashed:
+                        self._last_running = False
+                        self.running = False
+                        code = None
+                        tail = ""
+                        try:
+                            code = engine.exit_code()
+                            tail = engine.unexpected_exit_details()
+                        except Exception:
+                            pass
+                        suffix = f" (код {code})" if code is not None else ""
+                        self._log(f"winws2 неожиданно завершился{suffix} — обход остановлен.")
+                        last_line = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
+                        if last_line:
+                            self._log("winws2: " + last_line[:300])
+                        self.crashed = True
+                        self._refresh_status_ui()
+                        try:
+                            self.tk.bell()
+                        except Exception:
+                            pass
+                        if self._can_auto_recover():
+                            self._recovery_times.append(time.monotonic())
+                            self._log("Автовосстановление: подбираю другую рабочую стратегию…")
+                            self._notify("Обход неожиданно остановился. Подбираю другую рабочую стратегию…")
+                            self._start_auto_select(recovery=True)
+                        else:
+                            self._log("Автовосстановление: слишком частые остановки — нужно выбрать стратегию вручную.")
+                            self._notify("Обход остановился. Откройте Zapret Lite и нажмите «Запустить».")
+                    elif now != self._last_running:
+                        self._last_running = now
+                        self.running = now
+                        if not self.crashed or now:
+                            self._refresh_status_ui()
+            if not self._quitting:
+                self._tick_job = self.after(500, self._tick)
+        except Exception:
+            if not self._quitting:
+                try:
+                    self._tick_job = self.after(1000, self._tick)
+                except Exception:
+                    pass
+
+    # ------------------------------------------------------ папка стратегий
+
+    def _choose_folder(self) -> None:
+        try:
+            chosen = filedialog.askdirectory(parent=self, title="Выберите папку стратегий zapret")
+        except Exception:
+            chosen = ""
+        if not chosen:
+            self._log("Выбор папки отменён.")
+            return
+        p = Path(chosen)
+        is_root = core.is_zapret_root(p)
+        is_dir = core.is_strategies_dir(p)
+        if not is_root and not is_dir:
+            msg = "В выбранной папке нет стратегий general*.bat и winws2.exe (bin\\winws2.exe)."
+            self._log(msg)
+            self._show_warning(msg)
+            return
+        root = p if is_root else None
+        tdir = p if is_dir else (p if (root is not None and core.is_strategies_dir(root)) else None)
+        self._apply_source(root, tdir, "folder", f"Выбрана папка стратегий: {tdir or root}")
+
+    def _find_folder(self) -> None:
+        self._log("Автопоиск папки zapret…")
+        try:
+            roots = list(core.auto_scan_zapret_roots())
+        except Exception as exc:  # noqa: BLE001
+            roots = []
+            self._log(f"Автопоиск: ошибка — {exc}")
+        if not roots:
+            self._log("Автопоиск: папка zapret не найдена.")
+            self._notify("Автопоиск не нашёл папку zapret. Выберите её вручную.")
+            return
+        p = Path(roots[0])
+        root = p if core.is_zapret_root(p) else None
+        tdir = p if core.is_strategies_dir(p) else None
+        self._apply_source(root, tdir, "auto", f"Автопоиск: найдена папка {p.name}")
+
+    def _use_embedded(self) -> None:
+        self._apply_source(None, None, "embedded", "Выбраны встроенные стратегии")
+
+    def _apply_source(self, root: Path | None, tdir: Path | None, source: str, status_text: str) -> None:
+        if self.busy:
+            return
+        was_running = self._engine_running()
+        if was_running and self.engine is not None:
+            try:
+                self.engine.stop()
+            except Exception:
+                pass
+        if root is not None and core.is_zapret_root(root):
+            new_root: Path | None = root
+        elif self.root_path is not None and core.is_zapret_root(self.root_path):
+            new_root = self.root_path
+        else:
+            try:
+                new_root = core.detect_zapret_root()
+            except Exception:
+                new_root = None
+        new_tdir = tdir if (tdir is not None and core.is_strategies_dir(tdir)) else None
+        names = self._strategy_names_for(new_tdir, new_root)
+        if not names:
+            new_tdir = None
+            names = self._strategy_names_for(None, new_root)
+        if not names:
+            self._log("Не удалось загрузить ни одной стратегии.")
+            return
+        self.root_path = new_root
+        self.templates_dir = new_tdir
+        self.names = names
+        self.cfg["root"] = str(new_root) if new_root is not None else ""
+        self.cfg["strategies_source"] = source
+        self.cfg["strategies_dir"] = str(new_tdir) if new_tdir is not None else ""
+        self.cfg["strategy_status"] = {}
+        default = "general (FAKE TLS AUTO ALT).bat"
+        self.cfg["strategy"] = default if default in names else names[0]
+        self.cfg["last_good"] = self.cfg["strategy"]
+        self._save_cfg()
+        self.strategies = self._build_strategy_list(names, {})
+        self.selected_id = self.cfg["strategy"]
+        self.only_working = False
+        if hasattr(self, "filter_switch"):
+            try:
+                self.filter_switch.deselect(animate=False)
+            except Exception:
+                pass
+        self._make_engine()
+        self.crashed = False
+        self.running = False
+        self._last_running = False
+        where = f"{new_tdir or 'встроенные'} ({len(names)} шт.)"
+        if new_root is None:
+            self._log(f"{status_text}. Папка zapret не найдена — выберите её вместе со стратегиями.")
+        else:
+            self._log(f"{status_text}: {where}. Zapret: {new_root}")
+        self._refresh_strategies()
+        self._refresh_status_ui()
+        if was_running:
+            self._begin_start(prompt=False, kill_official=True)
+
+    # ------------------------------------------------------------------ трей
+
+    def _tray_toggle_bypass(self) -> None:
+        if self.busy:
+            return
+        if self._engine_running():
+            self._begin_stop()
+        else:
+            self._begin_start()
+
+    def _quit_now(self) -> None:
+        """Останавливает обход, сохраняет настройки, убирает трей и закрывает окно."""
         if self._quitting:
             return
         self._quitting = True
-        self.hide_tooltip()
-        self._close_popup()
-        if self.auto_after is not None:
+        self._pending_quit = False
+        try:
+            self.hide_tooltip()
+        except Exception:
+            pass
+        try:
+            self._close_popup()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "engine", None) is not None:
+                self.engine.stop()
+        except Exception:
+            pass
+        self.running = False
+        self._last_running = False
+        self.cfg["discord_enabled"] = bool(getattr(self, "discord_on", False))
+        self.cfg["boost_domains"] = list(getattr(self, "boost_domains", []) or [])
+        if hasattr(self, "cfg"):
             try:
-                self.after_cancel(self.auto_after)
+                core.save_config(self.cfg)
             except Exception:
                 pass
-            self.auto_after = None
-        icon = self.tray_icon
+        icon = getattr(self, "tray_icon", None)
         self.tray_icon = None
         if icon is not None:
             try:
@@ -1605,7 +2424,18 @@ class ZapretApp(ctk.CTk):
             pass
 
 
+
 def main() -> int:
+    if "--selftest" in sys.argv:
+        core.APP_VERSION = APP_VERSION
+        return int(core.run_selftest() or 0)
+    mutex = core.acquire_single_instance()
+    if mutex is None:
+        try:
+            core.show_info_box("Zapret Lite уже запущен.\nЗакройте уже открытое окно и попробуйте снова.")
+        except Exception:
+            pass
+        return 0
     app = ZapretApp()
     app.mainloop()
     return 0
