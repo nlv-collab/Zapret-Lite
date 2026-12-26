@@ -1,0 +1,88 @@
+# Zapret Lite
+
+Лёгкий менеджер обхода DPI для Windows на базе **zapret 2.0.0 / winws2**.
+Один `.exe`, без установки и без официального Zapret Manager.
+
+**Актуальная версия: 1.2.0** · [Скачать](https://github.com/nlv-collab/Zapret-Lite/releases/latest)
+
+## Возможности
+
+- **Запуск / остановка** обхода одной кнопкой.
+- **Переключатель Discord**:
+  - **выключен** (по умолчанию) — Discord не обрабатывается zapret и не конфликтует с GearUP Booster: убраны профили Discord Voice/Media, порты и домены Discord;
+  - **включён** — Discord обрабатывается zapret (GearUP для Discord не нужен).
+- **YouTube, Instagram и Twitch** работают всегда, без отдельных переключателей.
+- **Таблица стратегий** (24 встроенные):
+  - статус проверки: ✓ работает / ✗ не работает / — не проверялась;
+  - время последней проверки;
+  - кнопки «Проверить выбранную», «Проверить все» (~1,5 мин), «Подобрать и запустить» (однократный автоподбор первой рабочей стратегии).
+- **Папка стратегий zapret**:
+  - автопоиск при запуске и по кнопке «Найти» (Downloads, рабочий стол, документы, диски, папки рядом с программой);
+  - ручной выбор папки кнопкой «Выбрать папку…» — подходит папка `zapret-discord-youtube-…` с `bin\winws2.exe` и/или папка с файлами `general*.bat`;
+  - кнопка «Встроенные» возвращает 24 встроенные стратегии;
+  - если внешние стратегии были вручную очищены от Discord-профилей, при включённом Discord недостающие профили Voice/Media берутся из встроенных шаблонов.
+- **Исключения** — адреса и домены, которые zapret не должен обрабатывать. Принимаются ссылки и домены, например `https://builds.braydendwyer.com/` или `builds.braydendwyer.com`. `builds.braydendwyer.com` уже добавлен по умолчанию.
+- **Один экземпляр** программы и проверка запущенного официального Zapret Manager (предложит его закрыть).
+
+## Чего здесь нет
+
+В отличие от официального Zapret Manager, здесь нет постоянного watchdog-опроса, фоновых рейтингов и автоперебора, проверки сайтов, Telegram/MTProto, RuTracker, Minecraft, редактора глобальных списков, автообновления, автозапуска, трея и игровых фильтров портов. Только запуск/остановка, Discord, стратегии, папка стратегий и исключения.
+
+## Запуск
+
+1. Скачайте `Zapret-Lite-1.2.0.zip` из раздела **Releases** и распакуйте (или возьмите один `Zapret Lite.exe`).
+2. Запустите `Zapret Lite.exe`. Windows запросит права администратора — они нужны для `winws2` и драйвера WinDivert.
+3. При первом запуске на новом ПК встроенный zapret распакуется в `C:\ProgramData\ZapretLite\zapret` (путь без кириллицы).
+4. Если запущен официальный Zapret Manager, программа предложит его закрыть — два менеджера одновременно работать не должны.
+
+> При первом запуске Windows SmartScreen может показать предупреждение, так как `.exe` не подписан. Нажмите «Подробнее» → «Выполнить в любом случае».
+
+## Как это устроено
+
+- Оригинальные `.bat` и списки в папке zapret не изменяются. Программа сама собирает аргументы `winws2` из шаблонов стратегий и генерирует рабочие списки в `%LOCALAPPDATA%\ZapretLite\runtime\`.
+- Используются только доменные профили: `Domain Quic`, `Domain TLS`, `Youtube`, `GooglevideoWS` и Discord-профили при включённом Discord. Профили по IP-адресам (`IP Quic`, `IP TLS`) и GameFilter отключены.
+- При выключенном Discord из активного списка доменов убираются все Discord-домены, а порты Discord не попадают в захват `winws2`.
+- При смене папки стратегий сохранённые статусы проверки сбрасываются, чтобы не показывать устаревшие результаты.
+- Настройки и статусы: `%LOCALAPPDATA%\ZapretLite\config.json`
+- Логи: `%LOCALAPPDATA%\ZapretLite\logs\`
+
+## Ограничение исключений
+
+Домены в исключениях гарантированно не обрабатываются zapret, если трафик идёт напрямую (например, через GearUP). При включённом Discord не добавляйте `discord.com` в исключения — иначе он перестанет работать через zapret.
+
+## Сборка из исходников
+
+Нужны Python 3.12 и PyInstaller:
+
+```powershell
+pip install pyinstaller
+python -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin `
+  --name "Zapret Lite" --icon "source\app.ico" `
+  --add-data "source\templates;templates" `
+  --add-data "source\zapret_base;zapret_base" `
+  --add-data "source\app.ico;." `
+  "source\zapret_lite.py"
+```
+
+Самопроверка без запуска GUI и winws2:
+
+```powershell
+python source\zapret_lite.py --selftest
+# или у собранного exe:
+"Zapret Lite.exe" --selftest
+# результат: %LOCALAPPDATA%\ZapretLite\selftest.txt
+```
+
+Структура репозитория:
+
+- `source/zapret_lite.py` — исходный код (Python 3.12 + tkinter);
+- `source/templates/` — 24 шаблона стратегий `general*.bat`;
+- `source/zapret_base/` — встроенное ядро zapret (`bin`, `lua`, `lists`, `utils`);
+- `source/app.ico` — иконка.
+
+## Благодарности
+
+- [bol-van/zapret](https://github.com/bol-van/zapret) — `winws2` и WinDivert-компоненты;
+- [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) — набор стратегий `zapret-discord-youtube 2.0.0`.
+
+`zapret_base` содержит компоненты сторонних проектов, распространяемые на условиях их собственных лицензий.

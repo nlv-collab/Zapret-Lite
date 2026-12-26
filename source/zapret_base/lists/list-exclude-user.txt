@@ -1,0 +1,4 @@
+# zapret-manager: служебные домены Microsoft/Minecraft
+minecraftservices.com
+mojang.com
+minecraft-services.net

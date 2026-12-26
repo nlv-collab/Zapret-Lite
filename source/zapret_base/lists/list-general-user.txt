@@ -1,0 +1,25 @@
+# zapret-manager: Telegram, WhatsApp, Instagram
+telegram.org
+telegram.me
+t.me
+tdesktop.com
+web.telegram.org
+api.telegram.org
+whatsapp.com
+whatsapp.net
+web.whatsapp.com
+static.whatsapp.net
+mmg.whatsapp.net
+wa.me
+instagram.com
+www.instagram.com
+i.instagram.com
+cdninstagram.com
+scontent.cdninstagram.com
+instagramstatic-a.akamaihd.net
+# zapret-manager: custom sites (start)
+twitch.tv
+ttvnw.net
+jtvnw.net
+live-video.net
+# zapret-manager: custom sites (end)
