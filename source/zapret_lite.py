@@ -26,12 +26,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from pathlib import Path
 
 APP_NAME = "Zapret Lite"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
+GITHUB_URL = "https://github.com/nlv-collab/Zapret-Lite"
 DEFAULT_ROOT_NAME = "zapret-discord-youtube-2.0.0"
 BUNDLED_ZAPRET_NAME = "zapret_base"
 BUNDLED_ZAPRET_VERSION = "2.0.0-lite1"
@@ -176,21 +178,16 @@ DEADLOCK_DOMAINS = [
     "builds.blackmore.academy",
 ]
 
-# Пользовательские исключения по умолчанию (можно менять в окне программы).
-DEFAULT_EXCLUSIONS: list[str] = []
-# В версиях 1.2.1 и ниже builds.braydendwyer.com добавлялся в исключения по умолчанию.
-LEGACY_DEFAULT_EXCLUSIONS = ["builds.braydendwyer.com"]
-
 _HOST_RE = re.compile(
     r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
 )
 
 
-def normalize_exclusion(value: str) -> str | None:
-    """Превращает ссылку или домен в имя хоста для list-exclude.
+def normalize_domain(value: str) -> str | None:
+    """Превращает ссылку или домен в имя хоста для списка Boost.
 
-    Примеры: 'https://builds.braydendwyer.com/path?x=1' -> 'builds.braydendwyer.com',
-    'builds.braydendwyer.com' -> 'builds.braydendwyer.com'.
+    Примеры: 'https://example.com/path?x=1' -> 'example.com',
+    'example.com' -> 'example.com'.
     """
     value = (value or "").strip().strip('"\'')
     if not value:
@@ -474,11 +471,12 @@ def load_config(root_hint: str | None = None) -> dict:
         "strategy": "general (ALT11).bat",
         "discord_enabled": False,
         "last_good": "general (ALT11).bat",
-        "exclusions": list(DEFAULT_EXCLUSIONS),
         "boost_domains": [],
         "strategy_status": {},
         "strategies_source": "auto",
         "strategies_dir": "",
+        "theme": "light",
+        "window_geometry": "",
         "check_version": 1,
     }
     try:
@@ -493,34 +491,30 @@ def load_config(root_hint: str | None = None) -> dict:
     except (TypeError, ValueError):
         old_check_version = 1
     needs_migration = old_check_version < 2
-    cfg["check_version"] = 2
+    needs_ui_migration = old_check_version < 3
+    cfg["check_version"] = 3
     root = detect_zapret_root(cfg.get("root") or root_hint)
     if root is not None:
         cfg["root"] = str(root)
     cfg["discord_enabled"] = bool(cfg.get("discord_enabled", False))
-    raw_excl = cfg.get("exclusions", [])
-    if not isinstance(raw_excl, list):
-        raw_excl = list(DEFAULT_EXCLUSIONS)
-    if needs_migration and isinstance(raw_excl, list):
-        # Старый дефолт: builds.braydendwyer.com исключался, из-за чего не
-        # скачивался app.js Better Builds. Теперь домен всегда обрабатывается.
-        raw_excl = [x for x in raw_excl if normalize_exclusion(str(x)) not in LEGACY_DEFAULT_EXCLUSIONS]
-    clean_excl: list[str] = []
-    for item in raw_excl:
-        h = normalize_exclusion(str(item))
-        if h and h not in clean_excl:
-            clean_excl.append(h)
-    cfg["exclusions"] = clean_excl
+    # Раздел «Исключения» убран в 1.4.0: zapret и так обрабатывает только
+    # явные списки сервисов, Deadlock и Boost. Внутренний SAFE_EXCLUDE_DOMAINS
+    # (Minecraft) остаётся скрытым.
+    cfg.pop("exclusions", None)
 
     raw_boost = cfg.get("boost_domains", [])
     if not isinstance(raw_boost, list):
         raw_boost = []
     clean_boost: list[str] = []
     for item in raw_boost:
-        h = normalize_exclusion(str(item))
-        if h and h not in clean_boost and h not in clean_excl:
+        h = normalize_domain(str(item))
+        if h and h not in clean_boost:
             clean_boost.append(h)
     cfg["boost_domains"] = clean_boost
+
+    theme = str(cfg.get("theme") or "light").strip().lower()
+    cfg["theme"] = theme if theme in ("light", "dark") else "light"
+    cfg["window_geometry"] = str(cfg.get("window_geometry") or "").strip()
 
     # Папка стратегий: auto (искать рядом с zapret), folder (выбрана вручную)
     # или embedded (встроенные 24 стратегии).
@@ -579,7 +573,7 @@ def load_config(root_hint: str | None = None) -> dict:
             cfg["last_good"] = cfg["strategy"]
         clean_status = {}
     cfg["strategy_status"] = clean_status
-    if needs_migration:
+    if needs_migration or needs_ui_migration:
         save_config(cfg)
     return cfg
 
@@ -612,6 +606,16 @@ def template_filenames(templates_dir: Path | None = None) -> list[str]:
 
 def display_name(filename: str) -> str:
     return filename[:-4] if filename.lower().endswith(".bat") else filename
+
+
+def short_display_name(filename: str) -> str:
+    """Короткое имя для таблицы: 'general (FAKE TLS AUTO ALT).bat' -> 'FAKE TLS AUTO ALT'."""
+    full = display_name(filename)
+    if full.lower().startswith("general (") and full.endswith(")"):
+        return full[9:-1]
+    if full.lower() == "general":
+        return "general (обычная)"
+    return full
 
 
 # Разделение командной строки Windows как в CRT.
@@ -766,11 +770,9 @@ def _dedupe(items: list[str]) -> list[str]:
 def write_runtime_lists(
     root: Path,
     discord_enabled: bool,
-    exclusions: list[str] | None = None,
     boost_domains: list[str] | None = None,
 ) -> dict[str, Path]:
     app_data_dirs()
-    exclusions = list(exclusions or [])
     boost_domains = list(boost_domains or [])
     general = list(TECH_DOMAINS)
     general += ["googlevideo.com"]
@@ -789,8 +791,7 @@ def write_runtime_lists(
     }
     files["general"].write_text("\n".join(general) + "\n", encoding="utf-8")
     files["google"].write_text("\n".join(_dedupe(YOUTUBE_GOOGLE_DOMAINS)) + "\n", encoding="utf-8")
-    exclude_domains = _dedupe(SAFE_EXCLUDE_DOMAINS + [h for h in exclusions if h])
-    files["exclude"].write_text("\n".join(exclude_domains) + "\n", encoding="utf-8")
+    files["exclude"].write_text("\n".join(_dedupe(SAFE_EXCLUDE_DOMAINS)) + "\n", encoding="utf-8")
     # IP-профили отключены; файл нужен только для совместимости аргументов.
     ipset_lines = ["203.0.113.113/32"]
     base_ipset = root / "lists" / "ipset-exclude.txt"
@@ -843,11 +844,10 @@ def build_runtime_args(
     filename: str,
     root: Path,
     discord_enabled: bool,
-    exclusions: list[str] | None = None,
     templates_dir: Path | None = None,
     boost_domains: list[str] | None = None,
 ) -> list[str]:
-    files = write_runtime_lists(root, discord_enabled, exclusions, boost_domains)
+    files = write_runtime_lists(root, discord_enabled, boost_domains)
     exe = root / "bin" / "winws2.exe"
     if not exe.is_file():
         raise EngineError(f"Не найден {exe}")
@@ -954,8 +954,8 @@ def build_runtime_args(
         rewritten = rewrite(seg)
         if not rewritten:
             continue
-        # Профили, которые не импортируют шаблон h (Youtube, GooglevideoWS,
-        # Discord Media и т.п.), тоже должны уважать пользовательские исключения.
+        # Профили, которые не импортируют шаблон h (Youtube, Discord Media и
+        # т.п.), тоже подключают защитный список (Minecraft и т.п.).
         has_matcher = any(
             a.lower().startswith(("--hostlist=", "--hostlist-domains=")) for a in rewritten
         )
@@ -1078,6 +1078,10 @@ def youtube_ok(timeout: float = 4.0) -> bool:
         "https://redirector.googlevideo.com/generate_204",
         # Deadlock / Better Builds: некоторые стратегии ломают рукопожатие с сайтом.
         "https://builds.braydendwyer.com/",
+        # Twitch включён всегда, поэтому стратегия считается рабочей только если
+        # открываются и сайт, и плеер.
+        "https://www.twitch.tv/",
+        "https://player.twitch.tv/?channel=twitch&parent=localhost",
     ]
     with ThreadPoolExecutor(max_workers=len(targets)) as pool:
         results = list(pool.map(lambda u: http_ok(u, timeout=timeout), targets))
@@ -1145,12 +1149,14 @@ def _deadlock_diagnostic(timeout: float) -> list[dict]:
 
 
 def diagnose_network(discord_enabled: bool, timeout: float = 6.0) -> list[dict]:
-    """Разовая диагностика: интернет, YouTube, билды Deadlock и Discord (если включён)."""
+    """Разовая диагностика: интернет, YouTube, Twitch, билды Deadlock и Discord (если включён)."""
     jobs = [
         ("base", "Базовый интернет (ya.ru)", "https://ya.ru"),
         ("yt_site", "YouTube: сайт", "https://www.youtube.com/generate_204"),
         ("yt_img", "YouTube: превью", "https://i.ytimg.com/generate_204"),
         ("yt_video", "YouTube: видеосервер (googlevideo)", "https://redirector.googlevideo.com/generate_204"),
+        ("twitch", "Twitch: сайт", "https://www.twitch.tv/"),
+        ("twitch_player", "Twitch: плеер", "https://player.twitch.tv/?channel=twitch&parent=localhost"),
     ]
     if discord_enabled:
         jobs += [
@@ -1293,7 +1299,6 @@ class WinwsEngine:
         self,
         strategy_filename: str,
         discord_enabled: bool,
-        exclusions: list[str] | None = None,
         boost_domains: list[str] | None = None,
     ) -> None:
         with self._lock:
@@ -1308,7 +1313,6 @@ class WinwsEngine:
                 strategy_filename,
                 self.root,
                 discord_enabled,
-                exclusions,
                 self.templates_dir,
                 boost_domains,
             )
@@ -1424,16 +1428,16 @@ def run_selftest() -> int:
         active_dir = Path(cfg["strategies_dir"]) if cfg.get("strategies_dir") else EMBEDDED_TEMPLATES_DIR
         active_names = template_filenames(active_dir)
         report(len(active_names) > 0, f"active strategies: {active_dir} ({len(active_names)})")
-        exclusions = list(cfg.get("exclusions") or [])
         boost = list(cfg.get("boost_domains") or [])
         report(isinstance(cfg.get("boost_domains"), list), "config: boost_domains list")
+        report("exclusions" not in cfg, "config: user exclusions removed (1.4.0)")
 
         def check_set(label: str, tdir: Path, set_names: list[str], require_discord_on: bool) -> None:
             for mode in (False, True):
                 bad = []
                 for fn in set_names:
                     try:
-                        args = build_runtime_args(fn, root, mode, exclusions, tdir, boost)
+                        args = build_runtime_args(fn, root, mode, tdir, boost)
                         joined = " ".join(args).lower().replace(str(root).lower(), "")
                         if "googlevideows" in joined or "wssize" in joined:
                             bad.append(f"{fn}: остался GooglevideoWS/wssize")
@@ -1464,7 +1468,7 @@ def run_selftest() -> int:
                     if fn not in names:
                         continue
                     try:
-                        args = build_runtime_args(fn, root, True, exclusions, active_dir, boost)
+                        args = build_runtime_args(fn, root, True, active_dir, boost)
                         joined = " ".join(args).lower().replace(str(root).lower(), "")
                         if "discord" not in joined:
                             bad.append(fn)
@@ -1476,18 +1480,23 @@ def run_selftest() -> int:
                     + ("missing Discord in: " + ", ".join(bad[:5]) if bad else "voice/media restored"),
                 )
             # Проверяем содержимое для обоих режимов ещё раз.
-            test_excl = _dedupe(exclusions + ["example-excluded.test"])
             test_boost = _dedupe(boost + ["example-boost.test"])
-            write_runtime_lists(root, False, test_excl, test_boost)
+            write_runtime_lists(root, False, test_boost)
             gen_off = (RUNTIME_DIR / "list-active-general.txt").read_text(encoding="utf-8").lower()
             report("discord.com" not in gen_off and "stable.dl2.discordapp.net" not in gen_off,
                    "discord off: no Discord domains in active list")
             report("example-boost.test" in gen_off,
                    "custom boost domain present in list-active-general.txt")
-            excl_text = (RUNTIME_DIR / "list-exclude-active.txt").read_text(encoding="utf-8").lower()
-            report("example-excluded.test" in excl_text,
-                   "custom exclusion present in list-exclude-active.txt")
-            write_runtime_lists(root, True, test_excl, test_boost)
+            report("twitch.tv" in gen_off and "live-video.net" in gen_off,
+                   "twitch domains always present in active general list")
+            excl_lines = [
+                ln.strip().lower()
+                for ln in (RUNTIME_DIR / "list-exclude-active.txt").read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            report(set(excl_lines) == set(SAFE_EXCLUDE_DOMAINS),
+                   "runtime exclude list: only built-in safe domains (no user exclusions)")
+            write_runtime_lists(root, True, test_boost)
             gen_on = (RUNTIME_DIR / "list-active-general.txt").read_text(encoding="utf-8").lower()
             report("discord.com" in gen_on and "stable.dl2.discordapp.net" in gen_on,
                    "discord on: Discord domains present")
@@ -1495,17 +1504,20 @@ def run_selftest() -> int:
             report("stable.dl2.discordapp.net" not in google and "youtube.com" in google,
                    "active google list has no Discord and has YouTube")
             report(all(d in gen_on for d in DEADLOCK_DOMAINS)
-                   and "builds.braydendwyer.com" not in (cfg.get("exclusions") or []),
-                   "deadlock domains boosted, legacy exclusion removed")
-            args_alt = build_runtime_args("general (ALT11).bat", root, False, test_excl, active_dir, boost)
+                   and "builds.braydendwyer.com" in gen_on,
+                   "deadlock domains always boosted")
+            args_alt = build_runtime_args("general (ALT11).bat", root, False, active_dir, boost)
             report(any(a.endswith("list-exclude-active.txt") for a in args_alt),
-                   "runtime args reference generated exclude list")
-            # Нормализация ссылок/доменов для исключений и Boost.
-            report(normalize_exclusion("https://builds.braydendwyer.com/some/path?x=1") == "builds.braydendwyer.com"
-                   and normalize_exclusion("builds.braydendwyer.com") == "builds.braydendwyer.com",
-                   "exclusion/boost URL normalization")
+                   "runtime args reference built-in exclude list")
+            # Нормализация ссылок/доменов для Boost.
+            report(normalize_domain("https://example.com/some/path?x=1") == "example.com"
+                   and normalize_domain("example.com") == "example.com",
+                   "boost URL normalization")
+            report(short_display_name("general (FAKE TLS AUTO ALT).bat") == "FAKE TLS AUTO ALT"
+                   and short_display_name("general.bat") == "general (обычная)",
+                   "short strategy names")
             # Оставляем исходный режим из конфига.
-            write_runtime_lists(root, bool(cfg.get("discord_enabled", False)), exclusions, boost)
+            write_runtime_lists(root, bool(cfg.get("discord_enabled", False)), boost)
         # Встроенный zapret: проверяем наличие и распаковку во временную папку.
         bundle_src = bundled_zapret_source()
         report(bundle_src is not None, f"bundled zapret source: {bundle_src}")
@@ -1522,7 +1534,7 @@ def run_selftest() -> int:
                 )
             finally:
                 shutil.rmtree(bundle_test_dest, ignore_errors=True)
-        args_alt = build_runtime_args("general (ALT11).bat", root, False, exclusions, active_dir, boost) if root else []
+        args_alt = build_runtime_args("general (ALT11).bat", root, False, active_dir, boost) if root else []
         lines.append("WF: " + " ".join(a for a in args_alt if a.startswith(("--wf-", "--name="))))
     except Exception as exc:
         ok_all = False
@@ -1565,18 +1577,67 @@ def run_gui() -> int:
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
     app_data_dirs()
     cfg = load_config()
 
+    themes = {
+        "light": {
+            "bg": "#f1f4f9",
+            "card": "#ffffff",
+            "card2": "#f6f8fc",
+            "border": "#dfe5ee",
+            "text": "#182233",
+            "muted": "#66758a",
+            "accent": "#2f6fed",
+            "accent_hover": "#245fd8",
+            "accent_soft": "#e3edff",
+            "green": "#17855a",
+            "green_hover": "#126e4a",
+            "red": "#cf4040",
+            "red_hover": "#b53535",
+            "orange": "#c97512",
+            "orange_hover": "#ae630c",
+            "grey": "#98a3b5",
+            "blue": "#2f6fed",
+            "selection": "#d6e5ff",
+            "track": "#c9d2df",
+            "ok_soft": "#e7f6ee",
+            "on_accent": "#ffffff",
+        },
+        "dark": {
+            "bg": "#11151c",
+            "card": "#1a202b",
+            "card2": "#141a23",
+            "border": "#2b3443",
+            "text": "#e9eef7",
+            "muted": "#94a2b8",
+            "accent": "#5b8ff5",
+            "accent_hover": "#4a7fe8",
+            "accent_soft": "#24344f",
+            "green": "#2f9e6a",
+            "green_hover": "#27885b",
+            "red": "#d95757",
+            "red_hover": "#c24747",
+            "orange": "#c98424",
+            "orange_hover": "#b2721c",
+            "grey": "#647084",
+            "blue": "#5b8ff5",
+            "selection": "#2c405f",
+            "track": "#3b4658",
+            "ok_soft": "#1d342a",
+            "on_accent": "#ffffff",
+        },
+    }
+
     class App:
-        BG = "#f2f5f9"
-        CARD = "#ffffff"
-        TEXT = "#1c2738"
-        MUTED = "#6d7a8c"
-        GREEN = "#1f9d68"
-        RED = "#d24b4b"
-        GREY = "#98a2b3"
-        BLUE = "#2b6fd6"
         TEST_TASKS = ("auto", "check_all", "check_selected")
 
         def __init__(self, tk_root: tk.Tk):
@@ -1590,6 +1651,7 @@ def run_gui() -> int:
             self.crashed = False
             self.official_checked = False
             self.pending_kill_official = False
+            self.diag_visible = False
             self.engine: WinwsEngine | None = None
             self.root_path: Path | None = Path(self.cfg["root"]) if self.cfg.get("root") else None
             self.templates_dir: Path | None = (
@@ -1607,6 +1669,12 @@ def run_gui() -> int:
                 self.templates_dir = None
                 self.names = template_filenames(EMBEDDED_TEMPLATES_DIR)
             self._updating_tree = False
+            self.theme = "dark" if self.cfg.get("theme") == "dark" else "light"
+            self.p = themes[self.theme]
+            self._cards: list[tk.Frame] = []
+            self._status_key = "grey"
+            self._discord_disabled = False
+            self.filter_var = tk.StringVar(value="all")
 
             self._build_ui()
             self._refresh_idle()
@@ -1628,146 +1696,453 @@ def run_gui() -> int:
             self.tk.after(1000, self._tick)
             self.tk.after(350, self._startup_official_check)
 
-        # ---------------- построение интерфейса ----------------
+        # ---------------- тема и стили ----------------
 
-        def _build_ui(self) -> None:
-            self.tk.title(APP_NAME)
-            self.tk.geometry("740x990")
-            self.tk.minsize(700, 900)
-            self.tk.configure(bg=self.BG)
-
+        def _configure_styles(self) -> None:
+            p = self.p
+            F = "Segoe UI"
             style = ttk.Style(self.tk)
             try:
-                style.theme_use("vista")
+                style.theme_use("clam")
             except Exception:
                 pass
-            style.configure("TFrame", background=self.BG)
-            style.configure("Card.TFrame", background=self.CARD)
-            style.configure("TLabel", background=self.BG, foreground=self.TEXT, font=("Segoe UI", 10))
-            style.configure("Card.TLabel", background=self.CARD, foreground=self.TEXT, font=("Segoe UI", 10))
-            style.configure("CardMuted.TLabel", background=self.CARD, foreground=self.MUTED, font=("Segoe UI", 9))
-            style.configure("Title.TLabel", background=self.BG, foreground=self.TEXT, font=("Segoe UI Semibold", 18))
-            style.configure("Sub.TLabel", background=self.BG, foreground=self.MUTED, font=("Segoe UI", 9))
-            style.configure("Big.TButton", font=("Segoe UI Semibold", 11), padding=(16, 10))
-            style.configure("Card.TCheckbutton", background=self.CARD, foreground=self.TEXT, font=("Segoe UI", 10))
-            style.configure("TCombobox", padding=4)
+
+            style.configure("TFrame", background=p["bg"])
+            style.configure("Card.TFrame", background=p["card"])
+            style.configure("TLabel", background=p["bg"], foreground=p["text"], font=(F, 10))
+            style.configure("Title.TLabel", background=p["bg"], foreground=p["text"], font=(F + " Semibold", 20))
+            style.configure("Sub.TLabel", background=p["bg"], foreground=p["muted"], font=(F, 9))
+            style.configure("Link.TLabel", background=p["bg"], foreground=p["accent"], font=(F, 9))
+            style.configure("Card.TLabel", background=p["card"], foreground=p["text"], font=(F, 10))
+            style.configure("CardTitle.TLabel", background=p["card"], foreground=p["text"], font=(F + " Semibold", 10))
+            style.configure("CardMuted.TLabel", background=p["card"], foreground=p["muted"], font=(F, 9))
+            style.configure("CardSmall.TLabel", background=p["card"], foreground=p["muted"], font=(F, 8))
+            style.configure("Ok.TLabel", background=p["card"], foreground=p["green"], font=(F + " Semibold", 11))
+            style.configure("Fail.TLabel", background=p["card"], foreground=p["red"], font=(F + " Semibold", 11))
+
+            def btn_style(name, bg, fg, hover, padding, font):
+                style.configure(
+                    name,
+                    background=bg,
+                    foreground=fg,
+                    padding=padding,
+                    font=font,
+                    borderwidth=0,
+                    relief="flat",
+                    focusthickness=0,
+                    focuscolor=bg,
+                    bordercolor=bg,
+                    lightcolor=bg,
+                    darkcolor=bg,
+                    anchor="center",
+                )
+                style.map(
+                    name,
+                    background=[("disabled", p["card2"]), ("pressed", hover), ("active", hover)],
+                    foreground=[("disabled", p["grey"])],
+                )
+
+            btn_style("TButton", p["card2"], p["text"], p["accent_soft"], (11, 6), (F, 9))
+            btn_style("Primary.TButton", p["accent"], p["on_accent"], p["accent_hover"], (14, 7), (F + " Semibold", 10))
+            btn_style("Start.TButton", p["green"], p["on_accent"], p["green_hover"], (16, 10), (F + " Semibold", 11))
+            btn_style("Stop.TButton", p["red"], p["on_accent"], p["red_hover"], (16, 10), (F + " Semibold", 11))
+            btn_style("Warn.TButton", p["orange"], p["on_accent"], p["orange_hover"], (16, 10), (F + " Semibold", 11))
+            btn_style("Small.TButton", p["card2"], p["text"], p["accent_soft"], (8, 4), (F, 9))
+
+            style.configure(
+                "Filter.Toolbutton",
+                background=p["card"],
+                foreground=p["muted"],
+                padding=(10, 4),
+                font=(F, 9),
+                borderwidth=0,
+                relief="flat",
+                focuscolor=p["card"],
+                bordercolor=p["card"],
+                lightcolor=p["card"],
+                darkcolor=p["card"],
+            )
+            style.map(
+                "Filter.Toolbutton",
+                background=[("selected", p["accent_soft"]), ("active", p["card2"])],
+                foreground=[("selected", p["accent"]), ("active", p["text"])],
+            )
+
+            style.configure(
+                "TNotebook",
+                background=p["bg"],
+                borderwidth=0,
+                tabmargins=(0, 0, 0, 0),
+                bordercolor=p["bg"],
+                lightcolor=p["bg"],
+                darkcolor=p["bg"],
+            )
+            style.configure(
+                "TNotebook.Tab",
+                background=p["bg"],
+                foreground=p["muted"],
+                padding=(18, 8),
+                font=(F + " Semibold", 10),
+                borderwidth=0,
+                focuscolor=p["bg"],
+                bordercolor=p["border"],
+                lightcolor=p["border"],
+                darkcolor=p["border"],
+            )
+            style.map(
+                "TNotebook.Tab",
+                background=[("selected", p["card"]), ("active", p["card2"])],
+                foreground=[("selected", p["accent"]), ("active", p["text"])],
+                bordercolor=[("selected", p["card"]), ("!selected", p["border"])],
+                lightcolor=[("selected", p["card"]), ("!selected", p["border"])],
+                darkcolor=[("selected", p["card"]), ("!selected", p["border"])],
+            )
+
             style.configure(
                 "Treeview",
-                background=self.CARD,
-                fieldbackground=self.CARD,
-                foreground=self.TEXT,
-                rowheight=24,
-                font=("Segoe UI", 9),
+                background=p["card"],
+                fieldbackground=p["card"],
+                foreground=p["text"],
+                rowheight=27,
+                font=(F, 9),
+                borderwidth=0,
+                relief="flat",
+                bordercolor=p["card"],
+                lightcolor=p["card"],
+                darkcolor=p["card"],
             )
-            style.configure("Treeview.Heading", font=("Segoe UI Semibold", 9), padding=(4, 3))
             style.map(
                 "Treeview",
-                background=[("selected", "#dce9fb")],
-                foreground=[("selected", self.TEXT)],
+                background=[("selected", p["selection"])],
+                foreground=[("selected", p["text"])],
+            )
+            style.configure(
+                "Treeview.Heading",
+                background=p["card2"],
+                foreground=p["muted"],
+                font=(F + " Semibold", 9),
+                padding=(6, 5),
+                relief="flat",
+                borderwidth=0,
+            )
+            style.map(
+                "Treeview.Heading",
+                background=[("active", p["card2"])],
+                foreground=[("active", p["text"])],
+                bordercolor=[("active", p["card2"])],
+                lightcolor=[("active", p["card2"])],
+                darkcolor=[("active", p["card2"])],
+            )
+            style.configure(
+                "Treeview.Heading",
+                bordercolor=p["card2"],
+                lightcolor=p["card2"],
+                darkcolor=p["card2"],
             )
 
-            outer = ttk.Frame(self.tk, padding=(18, 14, 18, 12))
+            style.configure(
+                "TEntry",
+                fieldbackground=p["card2"],
+                foreground=p["text"],
+                insertcolor=p["text"],
+                bordercolor=p["border"],
+                lightcolor=p["border"],
+                darkcolor=p["border"],
+                padding=(8, 6),
+                relief="flat",
+            )
+            style.map(
+                "TEntry",
+                bordercolor=[("focus", p["accent"])],
+                lightcolor=[("focus", p["accent"])],
+                darkcolor=[("focus", p["accent"])],
+            )
+
+            for sb in ("TScrollbar", "Vertical.TScrollbar", "Horizontal.TScrollbar"):
+                style.configure(
+                    sb,
+                    background=p["track"],
+                    troughcolor=p["card"],
+                    bordercolor=p["card"],
+                    arrowcolor=p["muted"],
+                    lightcolor=p["card"],
+                    darkcolor=p["card"],
+                    borderwidth=0,
+                    relief="flat",
+                    gripcount=0,
+                )
+                style.map(
+                    sb,
+                    background=[("active", p["muted"]), ("pressed", p["muted"])],
+                    troughcolor=[("active", p["card"])],
+                    lightcolor=[("active", p["card"])],
+                    darkcolor=[("active", p["card"])],
+                )
+
+            style.configure(
+                "Accent.Horizontal.TProgressbar",
+                troughcolor=p["card2"],
+                background=p["accent"],
+                bordercolor=p["card2"],
+                lightcolor=p["accent"],
+                darkcolor=p["accent"],
+                thickness=5,
+            )
+
+        def _apply_theme(self) -> None:
+            p = themes[self.theme]
+            self.p = p
+            self._configure_styles()
+            self.tk.configure(bg=p["bg"])
+            for wrap in self._cards:
+                try:
+                    wrap.configure(bg=p["card"], highlightbackground=p["border"])
+                except Exception:
+                    pass
+            self.dot.configure(bg=p["card"])
+            self._set_dot(self._status_key)
+            self.sw_discord.configure(bg=p["card"])
+            self._draw_switch()
+            self.txt_log.configure(
+                bg=p["card2"],
+                fg=p["text"],
+                insertbackground=p["text"],
+                selectbackground=p["selection"],
+                selectforeground=p["text"],
+                highlightbackground=p["border"],
+            )
+            self.lst_boost.configure(
+                bg=p["card2"],
+                fg=p["text"],
+                selectbackground=p["selection"],
+                selectforeground=p["text"],
+                highlightbackground=p["border"],
+                highlightcolor=p["accent"],
+            )
+            self.tree_strategies.tag_configure("ok", foreground=p["green"])
+            self.tree_strategies.tag_configure("fail", foreground=p["red"])
+            self.tree_strategies.tag_configure("unknown", foreground=p["muted"])
+            self.tree_strategies.tag_configure("running", background=p["ok_soft"], foreground=p["green"])
+            self.btn_theme.configure(text="Светлая тема" if self.theme == "dark" else "Тёмная тема")
+            self.tk.update_idletasks()
+
+        def on_toggle_theme(self) -> None:
+            self.theme = "dark" if self.theme == "light" else "light"
+            self.cfg["theme"] = self.theme
+            save_config(self.cfg)
+            self._apply_theme()
+            self._append_log("Тема: " + ("тёмная" if self.theme == "dark" else "светлая"))
+
+        def _draw_switch(self) -> None:
+            if not hasattr(self, "sw_discord"):
+                return
+            p = self.p
+            c = self.sw_discord
+            c.delete("all")
+            on = bool(self.var_discord.get())
+            track = p["border"] if self._discord_disabled else (p["accent"] if on else p["track"])
+            pts = [
+                13, 1, 33, 1, 45, 1, 45, 13, 45, 25, 33, 25, 13, 25, 1, 25, 1, 13, 1, 1,
+            ]
+            c.create_polygon(pts, smooth=True, fill=track, outline="")
+            kx = 23 if on else 3
+            c.create_oval(kx, 3, kx + 20, 23, fill="#ffffff", outline="")
+
+        def _update_discord_note(self) -> None:
+            if not hasattr(self, "var_discord_note"):
+                return
+            if self.var_discord.get():
+                self.var_discord_note.set(
+                    "Включено — Discord работает через zapret. GearUP для Discord можно не включать."
+                )
+            else:
+                self.var_discord_note.set(
+                    "Выключено — Discord идёт через GearUP и не затрагивается zapret."
+                )
+
+        # ---------------- построение интерфейса ----------------
+
+        def _card(self, parent, pad=(14, 12)):
+            wrap = tk.Frame(
+                parent,
+                bg=self.p["card"],
+                highlightthickness=1,
+                highlightbackground=self.p["border"],
+            )
+            self._cards.append(wrap)
+            inner = ttk.Frame(wrap, style="Card.TFrame", padding=pad)
+            inner.pack(fill="both", expand=True)
+            return wrap, inner
+
+        def _build_ui(self) -> None:
+            p = self.p
+            self.tk.title(APP_NAME)
+            self.tk.configure(bg=p["bg"])
+            self._configure_styles()
+
+            self._saved_geom = None
+            raw_geom = str(self.cfg.get("window_geometry") or "")
+            m = re.match(r"^(\d+)x(\d+)(?:([+-]-?\d+)([+-]-?\d+))?$", raw_geom)
+            if m:
+                try:
+                    w = max(660, int(m.group(1)))
+                    h = max(680, int(m.group(2)))
+                    x = int(m.group(3).replace("+-", "-")) if m.group(3) else None
+                    y = int(m.group(4).replace("+-", "-")) if m.group(4) else None
+                    self._saved_geom = (w, h, x, y)
+                except ValueError:
+                    self._saved_geom = None
+            self.tk.minsize(660, 680)
+
+            outer = ttk.Frame(self.tk, padding=(20, 16, 20, 10))
             outer.pack(fill="both", expand=True)
 
-            # Заголовок
             head = ttk.Frame(outer)
-            head.pack(fill="x", pady=(0, 10))
-            ttk.Label(head, text=APP_NAME, style="Title.TLabel").pack(anchor="w")
+            head.pack(fill="x", pady=(0, 12))
+            head.columnconfigure(0, weight=1)
+            head_left = ttk.Frame(head)
+            head_left.grid(row=0, column=0, sticky="w")
+            ttk.Label(head_left, text=APP_NAME, style="Title.TLabel").pack(anchor="w")
             ttk.Label(
-                head,
-                text="YouTube • Instagram • Twitch работают всегда. Discord — по переключателю.",
+                head_left,
+                text="YouTube, Twitch, Instagram и билды Deadlock — всегда. Discord — по переключателю.",
                 style="Sub.TLabel",
             ).pack(anchor="w", pady=(2, 0))
+            self.btn_theme = ttk.Button(
+                head, text="Тёмная тема", style="Small.TButton", command=self.on_toggle_theme
+            )
+            self.btn_theme.grid(row=0, column=1, sticky="ne", padx=(12, 0), pady=(4, 0))
 
-            def card(parent, pad=(14, 12)):
-                wrap = tk.Frame(parent, bg=self.CARD, highlightthickness=1, highlightbackground="#e1e7ef")
-                wrap.pack(fill="x", pady=(0, 10))
-                inner = ttk.Frame(wrap, style="Card.TFrame", padding=pad)
-                inner.pack(fill="x")
-                return inner
+            self.nb = ttk.Notebook(outer)
+            self.nb.pack(fill="both", expand=True)
+
+            # ================= Вкладка «Обход» =================
+            self.tab_main = ttk.Frame(self.nb, padding=(0, 12, 0, 0))
+            self.nb.add(self.tab_main, text="Обход")
 
             # Статус и главная кнопка
-            c1 = card(outer)
+            wrap, c1 = self._card(self.tab_main)
+            wrap.pack(fill="x", pady=(0, 10))
             c1.columnconfigure(0, weight=1)
             status_row = ttk.Frame(c1, style="Card.TFrame")
             status_row.grid(row=0, column=0, sticky="w")
-            self.dot = tk.Canvas(status_row, width=18, height=18, bg=self.CARD, highlightthickness=0)
+            self.dot = tk.Canvas(status_row, width=18, height=18, bg=p["card"], highlightthickness=0)
             self.dot.pack(side="left", padx=(0, 8))
-            self.dot_id = self.dot.create_oval(4, 4, 14, 14, fill=self.GREY, outline="")
+            self.dot_id = self.dot.create_oval(4, 4, 14, 14, fill=p["grey"], outline="")
             st_text = ttk.Frame(status_row, style="Card.TFrame")
             st_text.pack(side="left")
             self.var_status = tk.StringVar(value="Остановлено")
             self.var_sub = tk.StringVar(value="Нажмите «Запустить»")
-            ttk.Label(st_text, textvariable=self.var_status, style="Card.TLabel", font=("Segoe UI Semibold", 12)).pack(anchor="w")
+            ttk.Label(
+                st_text, textvariable=self.var_status, style="Card.TLabel", font=("Segoe UI Semibold", 13)
+            ).pack(anchor="w")
             ttk.Label(st_text, textvariable=self.var_sub, style="CardMuted.TLabel").pack(anchor="w")
-            self.btn_main = ttk.Button(c1, text="Запустить", style="Big.TButton", width=16, command=self.on_main)
+            self.btn_main = ttk.Button(c1, text="Запустить", style="Start.TButton", width=15, command=self.on_main)
             self.btn_main.grid(row=0, column=1, sticky="e", padx=(12, 0))
-            self.btn_diag = ttk.Button(c1, text="Диагностика", width=16, command=self.on_diagnostics)
+            self.btn_diag = ttk.Button(
+                c1, text="Диагностика", style="Small.TButton", width=15, command=self.on_diagnostics
+            )
             self.btn_diag.grid(row=1, column=1, sticky="e", padx=(12, 0), pady=(6, 0))
+            self.progress = ttk.Progressbar(
+                c1, style="Accent.Horizontal.TProgressbar", mode="determinate", maximum=100
+            )
+            self.progress.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+            self.progress.grid_remove()
 
             # Discord
-            c2 = card(outer)
+            wrap, c2 = self._card(self.tab_main)
+            wrap.pack(fill="x", pady=(0, 10))
+            c2.columnconfigure(1, weight=1)
             self.var_discord = tk.BooleanVar(value=bool(self.cfg.get("discord_enabled", False)))
-            self.chk_discord = ttk.Checkbutton(
-                c2,
-                text="Обрабатывать Discord через zapret",
-                variable=self.var_discord,
-                style="Card.TCheckbutton",
-                command=self.on_discord_toggle,
+            self.var_discord_note = tk.StringVar(value="")
+            self.sw_discord = tk.Canvas(
+                c2, width=46, height=26, bg=p["card"], highlightthickness=0, cursor="hand2"
             )
-            self.chk_discord.pack(anchor="w")
+            self.sw_discord.grid(row=0, column=0, sticky="w", padx=(0, 10))
+            self.sw_discord.bind("<Button-1>", self._click_discord_switch)
+            self.lbl_discord_title = ttk.Label(
+                c2, text="Обрабатывать Discord через zapret", style="CardTitle.TLabel", cursor="hand2"
+            )
+            self.lbl_discord_title.grid(row=0, column=1, sticky="w")
+            self.lbl_discord_title.bind("<Button-1>", self._click_discord_switch)
             ttk.Label(
                 c2,
-                text="Выключено — Discord идёт через GearUP и не затрагивается zapret.\n"
-                     "Включено — Discord работает через zapret (GearUP для Discord можно не включать).",
+                textvariable=self.var_discord_note,
                 style="CardMuted.TLabel",
                 justify="left",
-            ).pack(anchor="w", pady=(5, 0))
+                wraplength=575,
+            ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+            self._update_discord_note()
+            self._draw_switch()
 
-            # Стратегия
-            c3 = card(outer)
+            # Область стратегий / встроенной диагностики
+            self.strategy_host = ttk.Frame(self.tab_main)
+            self.strategy_host.pack(fill="both", expand=True)
+
+            self.c3_wrap, c3 = self._card(self.strategy_host)
+            self.c3_wrap.pack(fill="both", expand=True)
             c3.columnconfigure(0, weight=1)
-            ttk.Label(c3, text="Стратегия", style="Card.TLabel", font=("Segoe UI Semibold", 10)).grid(
-                row=0, column=0, sticky="w", pady=(0, 6)
-            )
-            tree_frame = tk.Frame(c3, bg=self.CARD)
-            tree_frame.grid(row=1, column=0, sticky="ew")
+            self.c3_header = ttk.Frame(c3, style="Card.TFrame")
+            self.c3_header.grid(row=0, column=0, sticky="ew")
+            self.c3_header.columnconfigure(0, weight=1)
+            self.var_strat_title = tk.StringVar(value="Стратегия")
+            ttk.Label(
+                self.c3_header, textvariable=self.var_strat_title, style="CardTitle.TLabel"
+            ).grid(row=0, column=0, sticky="w")
+            filt = ttk.Frame(self.c3_header, style="Card.TFrame")
+            filt.grid(row=0, column=1, sticky="e")
+            self._filter_buttons: list[ttk.Radiobutton] = []
+            for val, label in (("all", "Все"), ("ok", "Рабочие"), ("fail", "Нерабочие")):
+                rb = ttk.Radiobutton(
+                    filt,
+                    text=label,
+                    value=val,
+                    variable=self.filter_var,
+                    style="Filter.Toolbutton",
+                    command=self._on_filter_change,
+                )
+                rb.pack(side="left", padx=(4, 0))
+                self._filter_buttons.append(rb)
+
+            tree_frame = ttk.Frame(c3, style="Card.TFrame")
+            tree_frame.grid(row=1, column=0, sticky="ew", pady=(8, 0))
             tree_frame.columnconfigure(0, weight=1)
             self.tree_strategies = ttk.Treeview(
                 tree_frame,
                 columns=("name", "status", "tested"),
                 show="headings",
-                height=5,
+                height=7,
                 selectmode="browse",
             )
             self.tree_strategies.heading("name", text="Стратегия", anchor="w")
             self.tree_strategies.heading("status", text="Статус проверки", anchor="w")
             self.tree_strategies.heading("tested", text="Проверена", anchor="center")
-            self.tree_strategies.column("name", width=260, minwidth=180, anchor="w", stretch=True)
-            self.tree_strategies.column("status", width=215, minwidth=170, anchor="w", stretch=False)
+            self.tree_strategies.column("name", width=225, minwidth=170, anchor="w", stretch=True)
+            self.tree_strategies.column("status", width=225, minwidth=180, anchor="w", stretch=False)
             self.tree_strategies.column("tested", width=85, minwidth=70, anchor="center", stretch=False)
-            self.tree_strategies.tag_configure("ok", foreground=self.GREEN)
-            self.tree_strategies.tag_configure("fail", foreground=self.RED)
-            self.tree_strategies.tag_configure("unknown", foreground=self.MUTED)
-            self.tree_strategies.tag_configure("running", background="#e3f4ea", foreground="#136b47")
             tree_sb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree_strategies.yview)
             self.tree_strategies.configure(yscrollcommand=tree_sb.set)
             self.tree_strategies.grid(row=0, column=0, sticky="ew")
             tree_sb.grid(row=0, column=1, sticky="ns")
-            for fn in self.names:
-                self.tree_strategies.insert("", "end", iid=fn, values=(display_name(fn), "", ""))
             self.tree_strategies.bind("<<TreeviewSelect>>", self.on_strategy_selected)
 
             btn_row = ttk.Frame(c3, style="Card.TFrame")
-            btn_row.grid(row=2, column=0, sticky="w", pady=(8, 0))
-            self.btn_check_all = ttk.Button(btn_row, text="Проверить все", width=15, command=self.on_check_all)
-            self.btn_check_all.pack(side="left")
-            self.btn_check_sel = ttk.Button(btn_row, text="Проверить выбранную", width=20, command=self.on_check_selected)
+            btn_row.grid(row=2, column=0, sticky="ew", pady=(10, 0))
+            self.btn_auto = ttk.Button(
+                btn_row, text="Подобрать и запустить", style="Primary.TButton", command=self.on_auto
+            )
+            self.btn_auto.pack(side="left")
+            self.btn_check_sel = ttk.Button(
+                btn_row, text="Проверить выбранную", style="TButton", command=self.on_check_selected
+            )
             self.btn_check_sel.pack(side="left", padx=(8, 0))
-            self.btn_auto = ttk.Button(btn_row, text="Подобрать и запустить", width=23, command=self.on_auto)
-            self.btn_auto.pack(side="left", padx=(8, 0))
+            self.btn_check_all = ttk.Button(
+                btn_row, text="Проверить все", style="TButton", command=self.on_check_all
+            )
+            self.btn_check_all.pack(side="left", padx=(8, 0))
+
             src_row = ttk.Frame(c3, style="Card.TFrame")
-            src_row.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+            src_row.grid(row=3, column=0, sticky="ew", pady=(10, 0))
             src_row.columnconfigure(0, weight=1)
             self.var_tpl = tk.StringVar(value="")
             self.lbl_tpl = ttk.Label(
@@ -1775,137 +2150,219 @@ def run_gui() -> int:
                 textvariable=self.var_tpl,
                 style="CardMuted.TLabel",
                 justify="left",
-                wraplength=360,
+                wraplength=330,
             )
             self.lbl_tpl.grid(row=0, column=0, sticky="w", padx=(0, 8))
             src_btns = ttk.Frame(src_row, style="Card.TFrame")
             src_btns.grid(row=0, column=1, sticky="e")
             self.btn_tpl_browse = ttk.Button(
-                src_btns, text="Выбрать папку…", width=15, command=self.on_choose_folder
+                src_btns, text="Выбрать папку…", style="Small.TButton", command=self.on_choose_folder
             )
             self.btn_tpl_browse.pack(side="left")
             self.btn_tpl_auto = ttk.Button(
-                src_btns, text="Найти", width=8, command=self.on_auto_find_folder
+                src_btns, text="Найти", style="Small.TButton", command=self.on_auto_find_folder
             )
             self.btn_tpl_auto.pack(side="left", padx=(6, 0))
             self.btn_tpl_embedded = ttk.Button(
-                src_btns, text="Встроенные", width=12, command=self.on_use_embedded
+                src_btns, text="Встроенные", style="Small.TButton", command=self.on_use_embedded
             )
             self.btn_tpl_embedded.pack(side="left", padx=(6, 0))
             self._refresh_source_label()
+
             ttk.Label(
                 c3,
-                text="✓ работает / ✗ не работает / — не проверялась (проверка по YouTube).\n"
-                     "«Проверить все» отмечает все стратегии (1–2 мин). «Подобрать и запустить» ищет первую рабочую и запускает её.",
+                text="✓ работает · ✗ не работает · — не проверялась. Проверка: YouTube, видеосервер, Twitch и билды Deadlock.\n"
+                     "«Проверить все» занимает 1–2 минуты; «Подобрать и запустить» идёт по списку до первой рабочей.",
+                style="CardSmall.TLabel",
+                justify="left",
+            ).grid(row=4, column=0, sticky="w", pady=(8, 0))
+
+            # Встроенная панель диагностики (показывается вместо карточки стратегий)
+            self.diag_wrap, diag = self._card(self.strategy_host)
+            diag.columnconfigure(0, weight=1)
+            diag_head = ttk.Frame(diag, style="Card.TFrame")
+            diag_head.grid(row=0, column=0, sticky="ew")
+            diag_head.columnconfigure(0, weight=1)
+            ttk.Label(diag_head, text="Диагностика", style="CardTitle.TLabel").grid(row=0, column=0, sticky="w")
+            self.var_diag_summary = tk.StringVar(value="")
+            ttk.Label(
+                diag_head, textvariable=self.var_diag_summary, style="CardMuted.TLabel"
+            ).grid(row=0, column=1, sticky="e")
+            self.diag_rows_frame = ttk.Frame(diag, style="Card.TFrame")
+            self.diag_rows_frame.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+            self.diag_rows_frame.columnconfigure(0, weight=1)
+            self.var_diag_note = tk.StringVar(value="")
+            ttk.Label(
+                diag,
+                textvariable=self.var_diag_note,
                 style="CardMuted.TLabel",
                 justify="left",
+                wraplength=600,
+            ).grid(row=2, column=0, sticky="w", pady=(8, 0))
+            diag_btns = ttk.Frame(diag, style="Card.TFrame")
+            diag_btns.grid(row=3, column=0, sticky="ew", pady=(12, 0))
+            self.btn_diag_again = ttk.Button(
+                diag_btns, text="Повторить", style="TButton", command=self.on_diagnostics
+            )
+            self.btn_diag_again.pack(side="left")
+            self.btn_diag_back = ttk.Button(
+                diag_btns, text="Назад к стратегиям", style="Primary.TButton", command=self._hide_diag_panel
+            )
+            self.btn_diag_back.pack(side="left", padx=(8, 0))
+
+            # ================= Вкладка «Домены» =================
+            tab_dom = ttk.Frame(self.nb, padding=(0, 12, 0, 0))
+            self.nb.add(tab_dom, text="Домены")
+            tab_dom.columnconfigure(0, weight=1)
+            tab_dom.rowconfigure(0, weight=1)
+            wrap, c4 = self._card(tab_dom)
+            wrap.grid(row=0, column=0, sticky="nsew")
+            c4.columnconfigure(0, weight=1)
+            c4.rowconfigure(3, weight=1)
+            ttk.Label(c4, text="Boost — обрабатывать через zapret", style="CardTitle.TLabel").grid(
+                row=0, column=0, sticky="w"
+            )
+            ttk.Label(
+                c4,
+                text="Ссылка или домен — сайт пойдёт через zapret. YouTube, Twitch, Instagram и билды Deadlock "
+                     "уже включены всегда. Изменения применяются сразу.",
+                style="CardMuted.TLabel",
+                justify="left",
+                wraplength=600,
+            ).grid(row=1, column=0, sticky="w", pady=(4, 10))
+            entry_row = ttk.Frame(c4, style="Card.TFrame")
+            entry_row.grid(row=2, column=0, sticky="ew")
+            entry_row.columnconfigure(0, weight=1)
+            self.var_boost = tk.StringVar()
+            self.ent_boost = ttk.Entry(entry_row, textvariable=self.var_boost)
+            self.ent_boost.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+            self.ent_boost.bind("<Return>", lambda _e: self.on_add_boost())
+            self.btn_add_boost = ttk.Button(
+                entry_row, text="Добавить", style="Primary.TButton", command=self.on_add_boost
+            )
+            self.btn_add_boost.grid(row=0, column=1, sticky="e")
+            list_row = ttk.Frame(c4, style="Card.TFrame")
+            list_row.grid(row=3, column=0, sticky="nsew", pady=(10, 0))
+            list_row.columnconfigure(0, weight=1)
+            list_row.rowconfigure(0, weight=1)
+            self.lst_boost = tk.Listbox(
+                list_row,
+                height=9,
+                selectmode=tk.BROWSE,
+                exportselection=False,
+                bg=p["card2"],
+                fg=p["text"],
+                selectbackground=p["selection"],
+                selectforeground=p["text"],
+                relief="flat",
+                highlightthickness=1,
+                highlightbackground=p["border"],
+                highlightcolor=p["accent"],
+                font=("Consolas", 10),
+                activestyle="none",
+            )
+            self.lst_boost.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+            self.btn_del_boost = ttk.Button(
+                list_row, text="Удалить выбранное", style="TButton", command=self.on_remove_boost
+            )
+            self.btn_del_boost.grid(row=0, column=1, sticky="nw")
+            self.var_boost_empty = tk.StringVar(value="")
+            ttk.Label(
+                c4, textvariable=self.var_boost_empty, style="CardMuted.TLabel"
             ).grid(row=4, column=0, sticky="w", pady=(6, 0))
-
-            # Исключения (zapret не трогает) и Boost (zapret обрабатывает)
-            c4 = card(outer)
-            c4.columnconfigure(0, weight=1, uniform="domcol")
-            c4.columnconfigure(1, weight=1, uniform="domcol")
-
-            def domain_column(col, title, add_cmd, del_cmd, hint):
-                f = ttk.Frame(c4, style="Card.TFrame")
-                f.grid(row=0, column=col, sticky="nsew", padx=(0, 8) if col == 0 else (8, 0))
-                f.columnconfigure(0, weight=1)
-                ttk.Label(
-                    f, text=title, style="Card.TLabel", font=("Segoe UI Semibold", 10)
-                ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
-                var = tk.StringVar()
-                ent = ttk.Entry(f, textvariable=var)
-                ent.grid(row=1, column=0, sticky="ew", padx=(0, 6))
-                ent.bind("<Return>", lambda _e, cmd=add_cmd: cmd())
-                btn_add = ttk.Button(f, text="Добавить", width=9, command=add_cmd)
-                btn_add.grid(row=1, column=1, sticky="e")
-                row = tk.Frame(f, bg=self.CARD)
-                row.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-                row.columnconfigure(0, weight=1)
-                lst = tk.Listbox(
-                    row,
-                    height=3,
-                    selectmode=tk.BROWSE,
-                    exportselection=False,
-                    bg="#f8fafc",
-                    fg=self.TEXT,
-                    selectbackground="#cfe0f8",
-                    selectforeground=self.TEXT,
-                    relief="flat",
-                    highlightthickness=1,
-                    highlightbackground="#d9e1ec",
-                    highlightcolor="#9bb8df",
-                    font=("Consolas", 10),
-                    activestyle="none",
-                )
-                lst.grid(row=0, column=0, sticky="ew", padx=(0, 6))
-                btn_del = ttk.Button(row, text="Удалить\nвыбранное", width=12, command=del_cmd)
-                btn_del.grid(row=0, column=1, sticky="n")
-                ttk.Label(
-                    f, text=hint, style="CardMuted.TLabel", justify="left", wraplength=295
-                ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
-                return var, ent, btn_add, lst, btn_del
-
-            (
-                self.var_excl,
-                self.ent_excl,
-                self.btn_add_excl,
-                self.lst_excl,
-                self.btn_del_excl,
-            ) = domain_column(
-                0,
-                "Исключения — не трогать",
-                self.on_add_exclusion,
-                self.on_remove_exclusion,
-                "Ссылка или домен — этот сайт пойдёт мимо zapret.",
-            )
-            (
-                self.var_boost,
-                self.ent_boost,
-                self.btn_add_boost,
-                self.lst_boost,
-                self.btn_del_boost,
-            ) = domain_column(
-                1,
-                "Boost — обрабатывать zapret",
-                self.on_add_boost,
-                self.on_remove_boost,
-                "Ссылка или домен — сайт пойдёт через zapret. Домены Deadlock уже включены.",
-            )
-            self._refresh_exclusions_list()
+            ttk.Label(
+                c4,
+                text="Встроено: builds.braydendwyer.com · relay.blackmore.academy · "
+                     "relay-data.blackmore.academy · builds.blackmore.academy",
+                style="CardSmall.TLabel",
+                justify="left",
+                wraplength=600,
+            ).grid(row=5, column=0, sticky="w", pady=(4, 0))
             self._refresh_boost_list()
 
-            # Журнал
-            log_wrap = tk.Frame(outer, bg=self.CARD, highlightthickness=1, highlightbackground="#e1e7ef")
-            log_wrap.pack(fill="both", expand=True)
-            ttk.Label(log_wrap, text="Журнал", style="Card.TLabel", font=("Segoe UI Semibold", 10)).pack(
-                anchor="w", padx=14, pady=(10, 4)
+            # ================= Вкладка «Журнал» =================
+            self.tab_log = ttk.Frame(self.nb, padding=(0, 12, 0, 0))
+            self.nb.add(self.tab_log, text="Журнал")
+            self.tab_log.columnconfigure(0, weight=1)
+            self.tab_log.rowconfigure(0, weight=1)
+            wrap, c5 = self._card(self.tab_log)
+            wrap.grid(row=0, column=0, sticky="nsew")
+            c5.columnconfigure(0, weight=1)
+            c5.rowconfigure(1, weight=1)
+            log_head = ttk.Frame(c5, style="Card.TFrame")
+            log_head.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+            ttk.Label(log_head, text="Журнал", style="CardTitle.TLabel").pack(side="left")
+            self.btn_copy_log = ttk.Button(
+                log_head, text="Копировать", style="Small.TButton", command=self.on_copy_log
             )
-            text_frame = tk.Frame(log_wrap, bg=self.CARD)
-            text_frame.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+            self.btn_copy_log.pack(side="right")
+            text_frame = ttk.Frame(c5, style="Card.TFrame")
+            text_frame.grid(row=1, column=0, sticky="nsew")
+            text_frame.columnconfigure(0, weight=1)
+            text_frame.rowconfigure(0, weight=1)
             self.txt_log = tk.Text(
                 text_frame,
-                height=3,
-                wrap="word",
-                bg="#f8fafc",
-                fg=self.TEXT,
+                height=20,
+                wrap="none",
+                bg=p["card2"],
+                fg=p["text"],
+                selectbackground=p["selection"],
+                selectforeground=p["text"],
+                insertbackground=p["text"],
                 relief="flat",
                 font=("Consolas", 9),
-                padx=8,
-                pady=6,
+                padx=10,
+                pady=8,
                 state="disabled",
-                highlightthickness=0,
+                highlightthickness=1,
+                highlightbackground=p["border"],
+                highlightcolor=p["border"],
             )
-            sb = ttk.Scrollbar(text_frame, orient="vertical", command=self.txt_log.yview)
-            self.txt_log.configure(yscrollcommand=sb.set)
-            self.txt_log.pack(side="left", fill="both", expand=True)
-            sb.pack(side="right", fill="y")
+            log_vsb = ttk.Scrollbar(text_frame, orient="vertical", command=self.txt_log.yview)
+            log_hsb = ttk.Scrollbar(text_frame, orient="horizontal", command=self.txt_log.xview)
+            self.txt_log.configure(yscrollcommand=log_vsb.set, xscrollcommand=log_hsb.set)
+            self.txt_log.grid(row=0, column=0, sticky="nsew")
+            log_vsb.grid(row=0, column=1, sticky="ns")
+            log_hsb.grid(row=1, column=0, columnspan=2, sticky="ew")
 
+            # Нижняя строка: версия и ссылка на GitHub
+            foot = ttk.Frame(outer)
+            foot.pack(fill="x", pady=(8, 0))
             ttk.Label(
-                outer,
-                text=f"{APP_NAME} {APP_VERSION} · zapret 2.0.0 / winws2",
+                foot,
+                text=f"{APP_NAME} {APP_VERSION} · zapret 2.0.0 / winws2 ·",
                 style="Sub.TLabel",
-            ).pack(anchor="center", pady=(6, 0))
+            ).pack(side="left")
+            link = ttk.Label(foot, text="GitHub", style="Link.TLabel", cursor="hand2")
+            link.pack(side="left", padx=(4, 0))
+            link.bind("<Button-1>", lambda _e: webbrowser.open(GITHUB_URL))
+
+            self._apply_theme()
+            self._apply_window_geometry()
+
+        def _apply_window_geometry(self) -> None:
+            self.tk.update_idletasks()
+            req_w = self.tk.winfo_reqwidth()
+            req_h = self.tk.winfo_reqheight()
+            sw = self.tk.winfo_screenwidth()
+            sh = self.tk.winfo_screenheight()
+            w = max(720, req_w + 8)
+            h = max(740, req_h + 8)
+            x = y = None
+            if self._saved_geom is not None:
+                sw_, sh_, sx_, sy_ = self._saved_geom
+                w = max(w, sw_)
+                h = max(h, sh_)
+                x, y = sx_, sy_
+            w = min(w, sw)
+            h = min(h, sh)
+            if x is None or y is None:
+                x = max(0, (sw - w) // 2)
+                y = max(0, (sh - h) // 2 - 30)
+            else:
+                x = max(0, min(x, max(0, sw - w)))
+                y = max(0, min(y, max(0, sh - h)))
+            self.tk.geometry(f"{w}x{h}+{x}+{y}")
 
         # ---------------- очередь событий из потоков ----------------
 
@@ -1929,6 +2386,7 @@ def run_gui() -> int:
                     self.post_err(on_err, exc)
                 else:
                     self.post_ok(on_ok, result)
+
             threading.Thread(target=runner, daemon=True).start()
 
         def _poll_queue(self) -> None:
@@ -1977,6 +2435,15 @@ def run_gui() -> int:
             self.txt_log.see("end")
             self.txt_log.configure(state="disabled")
 
+        def on_copy_log(self) -> None:
+            try:
+                text = self.txt_log.get("1.0", "end-1c")
+                self.tk.clipboard_clear()
+                self.tk.clipboard_append(text)
+                self._append_log("Журнал скопирован в буфер обмена.")
+            except Exception:
+                pass
+
         # ---------------- папка zapret / стратегий ----------------
 
         def _refresh_source_label(self) -> None:
@@ -1988,14 +2455,33 @@ def run_gui() -> int:
                 where = "встроенные"
             self.var_tpl.set(f"Папка стратегий: {where} ({len(self.names)} шт.)")
 
+        def _filtered_names(self) -> list[str]:
+            mode = self.filter_var.get() if hasattr(self, "filter_var") else "all"
+            if mode == "all":
+                return list(self.names)
+            statuses = self.cfg.get("strategy_status") or {}
+            out: list[str] = []
+            for fn in self.names:
+                rec = statuses.get(fn)
+                if not isinstance(rec, dict):
+                    continue
+                if mode == "ok" and rec.get("ok"):
+                    out.append(fn)
+                elif mode == "fail" and not rec.get("ok"):
+                    out.append(fn)
+            return out
+
+        def _on_filter_change(self) -> None:
+            if self.busy:
+                return
+            self._refresh_strategy_tree()
+
         def _rebuild_strategy_tree(self) -> None:
             if not hasattr(self, "tree_strategies"):
                 return
             self._updating_tree = True
             try:
                 self.tree_strategies.delete(*self.tree_strategies.get_children())
-                for fn in self.names:
-                    self.tree_strategies.insert("", "end", iid=fn, values=(display_name(fn), "", ""))
             finally:
                 self._updating_tree = False
             self._refresh_strategy_tree()
@@ -2042,16 +2528,20 @@ def run_gui() -> int:
                     self.engine.stop()
                 except Exception:
                     pass
+            self.crashed = False
             self.root_path = new_root
             self.templates_dir = new_tdir
             self.engine = WinwsEngine(new_root, log_cb=self.post_log, templates_dir=new_tdir)
             self.names = valid
             if changed:
                 self.cfg["strategy_status"] = {}
+                self.filter_var.set("all")
             if self.cfg.get("strategy") not in valid:
                 pref = self.cfg.get("last_good")
                 if pref in valid:
                     self.cfg["strategy"] = pref
+                elif "general (FAKE TLS AUTO ALT).bat" in valid:
+                    self.cfg["strategy"] = "general (FAKE TLS AUTO ALT).bat"
                 elif "general (ALT11).bat" in valid:
                     self.cfg["strategy"] = "general (ALT11).bat"
                 else:
@@ -2064,6 +2554,7 @@ def run_gui() -> int:
                 "embedded" if new_tdir is None else (source or "folder")
             )
             save_config(self.cfg)
+            self._hide_diag_panel()
             self._rebuild_strategy_tree()
             self._refresh_source_label()
             where = str(new_tdir) if new_tdir is not None else "встроенные"
@@ -2166,7 +2657,7 @@ def run_gui() -> int:
                 "find_folder",
                 "Поиск папки zapret…",
                 "Проверяю Downloads, диск и папки рядом…",
-                self.BLUE,
+                "blue",
             )
             self.submit(self._find_folder_work, self._on_folder_found, self._on_worker_error)
 
@@ -2182,27 +2673,22 @@ def run_gui() -> int:
 
         # ---------------- состояние интерфейса ----------------
 
-        def _set_dot(self, color: str) -> None:
-            self.dot.itemconfigure(self.dot_id, fill=color)
+        def _set_dot(self, key: str) -> None:
+            self._status_key = key
+            self.dot.itemconfigure(self.dot_id, fill=self.p.get(key, self.p["grey"]))
 
         def _set_controls(self, enabled: bool) -> None:
             state_btn = "normal" if enabled else "disabled"
-            self.btn_main.configure(state=state_btn)
-            self.btn_diag.configure(state=state_btn)
-            self.chk_discord.configure(state=state_btn)
-            self.btn_check_all.configure(state=state_btn)
-            self.btn_check_sel.configure(state=state_btn)
-            self.btn_tpl_browse.configure(state=state_btn)
-            self.btn_tpl_auto.configure(state=state_btn)
-            self.btn_tpl_embedded.configure(state=state_btn)
-            self.ent_excl.configure(state=state_btn)
-            self.btn_add_excl.configure(state=state_btn)
-            self.btn_del_excl.configure(state=state_btn)
-            self.lst_excl.configure(state=state_btn)
-            self.ent_boost.configure(state=state_btn)
-            self.btn_add_boost.configure(state=state_btn)
-            self.btn_del_boost.configure(state=state_btn)
-            self.lst_boost.configure(state=state_btn)
+            for w in (
+                self.btn_main, self.btn_diag, self.btn_check_all, self.btn_check_sel,
+                self.btn_tpl_browse, self.btn_tpl_auto, self.btn_tpl_embedded,
+                self.ent_boost, self.btn_add_boost, self.btn_del_boost, self.lst_boost,
+                self.btn_diag_again, self.btn_diag_back,
+                *getattr(self, "_filter_buttons", []),
+            ):
+                w.configure(state=state_btn)
+            self._discord_disabled = not enabled
+            self._draw_switch()
             if self.task in self.TEST_TASKS:
                 self.btn_auto.configure(state="normal", text="Отмена")
             else:
@@ -2213,26 +2699,30 @@ def run_gui() -> int:
                 return
             self.task = None
             self._set_controls(True)
+            try:
+                self.progress.grid_remove()
+            except Exception:
+                pass
             running = bool(self.engine and self.engine.is_running())
             self.last_running = running
             if running:
                 self.crashed = False
-                self._set_dot(self.GREEN)
+                self._set_dot("green")
                 self.var_status.set("Работает")
                 st = self.cfg.get("strategy", "")
                 disc = "вкл" if self.var_discord.get() else "выкл (GearUP)"
-                self.var_sub.set(f"{display_name(st)} · Discord: {disc}")
-                self.btn_main.configure(text="Остановить")
+                self.var_sub.set(f"{short_display_name(st)} · Discord: {disc}")
+                self.btn_main.configure(text="Остановить", style="Stop.TButton")
             elif self.crashed:
-                self._set_dot(self.RED)
+                self._set_dot("red")
                 self.var_status.set("Обход остановился")
                 self.var_sub.set("winws2 завершился неожиданно — нажмите «Перезапустить»")
-                self.btn_main.configure(text="Перезапустить")
+                self.btn_main.configure(text="Перезапустить", style="Warn.TButton")
             else:
-                self._set_dot(self.GREY)
+                self._set_dot("grey")
                 self.var_status.set("Остановлено")
                 self.var_sub.set("Нажмите «Запустить»")
-                self.btn_main.configure(text="Запустить")
+                self.btn_main.configure(text="Запустить", style="Start.TButton")
             self._refresh_strategy_tree()
 
         def _set_busy(self, task: str, status: str, sub: str = "", color: str | None = None) -> None:
@@ -2242,6 +2732,11 @@ def run_gui() -> int:
             self.var_sub.set(sub)
             if color:
                 self._set_dot(color)
+            if task in self.TEST_TASKS:
+                self.progress.configure(maximum=100, value=0)
+                self.progress.grid()
+            else:
+                self.progress.grid_remove()
             self._set_controls(False)
             if task in self.TEST_TASKS:
                 self.btn_auto.configure(state="normal", text="Отмена")
@@ -2251,6 +2746,13 @@ def run_gui() -> int:
             self.busy = False
             self.task = None
             self._refresh_idle()
+
+        def _update_progress(self, done: int, total: int) -> None:
+            if self.busy and self.task in self.TEST_TASKS and total > 0:
+                try:
+                    self.progress.configure(maximum=total, value=max(0, min(done, total)))
+                except Exception:
+                    pass
 
         def _handle_error(self, exc: Exception) -> None:
             if isinstance(exc, UserCancelled):
@@ -2290,7 +2792,7 @@ def run_gui() -> int:
                         return
                     kill = self.pending_kill_official
                     self.pending_kill_official = False
-                    self._set_busy("close_official", "Закрываю Zapret Manager…", "", self.BLUE)
+                    self._set_busy("close_official", "Закрываю Zapret Manager…", "", "blue")
 
                     def work():
                         if kill:
@@ -2329,7 +2831,7 @@ def run_gui() -> int:
             save_config(self.cfg)
             self.crashed = False
             self.cancel_event.clear()
-            self._set_busy("start", "Запуск…", display_name(strategy), self.BLUE)
+            self._set_busy("start", "Запуск…", short_display_name(strategy), "blue")
 
             def work():
                 if kill_official:
@@ -2338,7 +2840,6 @@ def run_gui() -> int:
                 self.engine.start(
                     strategy,
                     bool(self.cfg["discord_enabled"]),
-                    list(self.cfg.get("exclusions") or []),
                     list(self.cfg.get("boost_domains") or []),
                 )
                 return True
@@ -2350,7 +2851,7 @@ def run_gui() -> int:
             self._clear_busy()
 
         def _begin_stop(self) -> None:
-            self._set_busy("stop", "Останавливаю…", display_name(self.cfg.get("strategy", "")), self.BLUE)
+            self._set_busy("stop", "Останавливаю…", short_display_name(self.cfg.get("strategy", "")), "blue")
 
             def work():
                 assert self.engine is not None
@@ -2370,10 +2871,61 @@ def run_gui() -> int:
             msg = str(exc) or exc.__class__.__name__
             self._append_log("ОШИБКА: " + msg.replace("\n", " "))
             self.var_status.set("Ошибка")
-            self._set_dot(self.RED)
+            self._set_dot("red")
             messagebox.showerror(APP_NAME, msg)
 
-        # ---------------- диагностика ----------------
+        # ---------------- встроенная диагностика ----------------
+
+        def _clear_diag_rows(self) -> None:
+            for child in self.diag_rows_frame.winfo_children():
+                child.destroy()
+
+        def _show_diag_panel(self) -> None:
+            if self.diag_visible:
+                return
+            self.c3_wrap.pack_forget()
+            self.diag_wrap.pack(fill="both", expand=True)
+            self.diag_visible = True
+
+        def _hide_diag_panel(self) -> None:
+            if not self.diag_visible:
+                return
+            self.diag_wrap.pack_forget()
+            self.c3_wrap.pack(fill="both", expand=True)
+            self.diag_visible = False
+            self._refresh_strategy_tree()
+
+        def _render_diag_loading(self) -> None:
+            self._clear_diag_rows()
+            self.var_diag_summary.set("Проверка…")
+            self.var_diag_note.set("Проверяю сайты и сервисы…")
+            ttk.Label(
+                self.diag_rows_frame, text="Подождите, идёт проверка…", style="CardMuted.TLabel"
+            ).grid(row=0, column=0, sticky="w", pady=6)
+
+        def _render_diag_results(self, items: list[dict], header: str, note: str) -> None:
+            self._clear_diag_rows()
+            failed = [it for it in items if not it.get("ok")]
+            if failed:
+                self.var_diag_summary.set(f"✗ проблем: {len(failed)} из {len(items)}")
+            else:
+                self.var_diag_summary.set(f"✓ всё работает ({len(items)}/{len(items)})")
+            for i, it in enumerate(items):
+                ok = bool(it.get("ok"))
+                rf = ttk.Frame(self.diag_rows_frame, style="Card.TFrame")
+                rf.grid(row=i, column=0, sticky="ew", pady=2)
+                rf.columnconfigure(1, weight=1)
+                ttk.Label(
+                    rf, text="✓" if ok else "✗", style="Ok.TLabel" if ok else "Fail.TLabel", width=2
+                ).grid(row=0, column=0, sticky="w")
+                ttk.Label(rf, text=str(it.get("name") or ""), style="Card.TLabel").grid(
+                    row=0, column=1, sticky="w", padx=(4, 0)
+                )
+                ttk.Label(
+                    rf, text=str(it.get("detail") or ""), style="CardMuted.TLabel"
+                ).grid(row=0, column=2, sticky="e", padx=(12, 0))
+            self.var_diag_note.set(note)
+            self._append_log(header)
 
         def on_diagnostics(self) -> None:
             if self.busy:
@@ -2381,7 +2933,13 @@ def run_gui() -> int:
             discord = bool(self.var_discord.get())
             running = bool(self.engine is not None and self.engine.is_running())
             self.cancel_event.clear()
-            self._set_busy("diagnostics", "Диагностика…", "Проверяю сайты и сервисы", self.BLUE)
+            try:
+                self.nb.select(self.tab_main)
+            except Exception:
+                pass
+            self._show_diag_panel()
+            self._render_diag_loading()
+            self._set_busy("diagnostics", "Диагностика…", "Проверяю сайты и сервисы", "blue")
             self._append_log(
                 "Диагностика: проверяю сервисы"
                 + ("…" if running else " (обход выключен — проверка напрямую)…")
@@ -2390,7 +2948,7 @@ def run_gui() -> int:
             def work():
                 return diagnose_network(discord, 6.0)
 
-            self.submit(work, self._on_diagnostics_done, self._on_worker_error)
+            self.submit(work, self._on_diagnostics_done, self._on_diagnostics_error)
 
         def _on_diagnostics_done(self, result) -> None:
             items = list(result or [])
@@ -2398,9 +2956,10 @@ def run_gui() -> int:
             failed = [it for it in items if not it.get("ok")]
             if failed:
                 header = f"Диагностика: найдены проблемы ({len(failed)})."
+                note = ""
             else:
                 header = "Диагностика: всё работает."
-            self._append_log(header)
+                note = ""
             lines_out: list[str] = []
             for it in items:
                 self._append_log(
@@ -2416,19 +2975,30 @@ def run_gui() -> int:
             else:
                 note = "Обход выключен: проверка шла напрямую, без zapret."
             if not self.var_discord.get():
-                note += "\nDiscord выключен в zapret (проверка Discord не выполнялась)."
-            text = header + "\n\n" + "\n".join(lines_out) + "\n\n" + note
-            if failed:
-                messagebox.showwarning(APP_NAME, text, parent=self.tk)
-            else:
-                messagebox.showinfo(APP_NAME, text, parent=self.tk)
+                note += "\nDiscord выключен в zapret — проверка Discord не выполнялась."
+            # _render_diag_results сам пишет header в журнал.
+            self._render_diag_results(items, header, note)
 
-        # ---------------- переключатели ----------------
+        def _on_diagnostics_error(self, exc: Exception) -> None:
+            self._on_worker_error(exc)
+            self._hide_diag_panel()
+
+        # ---------------- переключатель Discord ----------------
+
+        def _click_discord_switch(self, _event=None) -> None:
+            if self._discord_disabled or self.busy:
+                return
+            self.var_discord.set(not self.var_discord.get())
+            self._update_discord_note()
+            self._draw_switch()
+            self.on_discord_toggle()
 
         def on_discord_toggle(self) -> None:
             if self.busy:
                 return
             enabled = bool(self.var_discord.get())
+            self._update_discord_note()
+            self._draw_switch()
             self.cfg["discord_enabled"] = enabled
             save_config(self.cfg)
             self._append_log("Discord через zapret: " + ("ВКЛЮЧЁН" if enabled else "ВЫКЛЮЧЕН (GearUP)"))
@@ -2486,16 +3056,34 @@ def run_gui() -> int:
                 return
             self._updating_tree = True
             try:
-                for fn in self.names:
+                statuses = self.cfg.get("strategy_status") or {}
+                ok_count = sum(
+                    1 for fn in self.names
+                    if isinstance(statuses.get(fn), dict) and statuses[fn].get("ok")
+                )
+                self.var_strat_title.set(f"Стратегия · рабочих {ok_count} из {len(self.names)}")
+                want = self._filtered_names()
+                for iid in list(self.tree_strategies.get_children()):
+                    if iid not in want:
+                        self.tree_strategies.delete(iid)
+                for idx, fn in enumerate(want):
                     txt, tested, tag = self._strategy_status_text(fn)
+                    vals = (short_display_name(fn), txt, tested)
                     if self.tree_strategies.exists(fn):
-                        self.tree_strategies.item(fn, values=(display_name(fn), txt, tested), tags=(tag,))
+                        self.tree_strategies.item(fn, values=vals, tags=(tag,))
+                        self.tree_strategies.move(fn, "", idx)
+                    else:
+                        self.tree_strategies.insert("", idx, iid=fn, values=vals, tags=(tag,))
                 cur = self.cfg.get("strategy")
-                if cur in self.names:
+                if cur in want:
                     sel = self.tree_strategies.selection()
                     if not sel or sel[0] != cur:
                         self.tree_strategies.selection_set(cur)
                     self.tree_strategies.see(cur)
+                else:
+                    sel = self.tree_strategies.selection()
+                    if sel:
+                        self.tree_strategies.selection_remove(*sel)
             finally:
                 self._updating_tree = False
 
@@ -2516,11 +3104,11 @@ def run_gui() -> int:
             assert self.engine is not None
             self.engine.stop()
 
-        def _test_one_strategy(self, fn: str, discord: bool, exclusions: list[str], boost: list[str]):
+        def _test_one_strategy(self, fn: str, discord: bool, boost: list[str]):
             """Возвращает (ok, ms, error). ok=None — проверка отменена."""
             assert self.engine is not None
             try:
-                self.engine.start(fn, discord, exclusions, boost)
+                self.engine.start(fn, discord, boost)
             except EngineError as exc:
                 self.engine.stop()
                 return False, None, str(exc).replace("\n", " ")
@@ -2537,7 +3125,7 @@ def run_gui() -> int:
                 self.engine.stop()
                 return None, None, None
             self.engine.stop()
-            return ok, ms, None if ok else "YouTube недоступен"
+            return ok, ms, None if ok else "YouTube/Twitch недоступны"
 
         def _apply_test_result(self, fn: str, ok: bool, ms: int | None) -> None:
             self._record_strategy_status(fn, ok, ms)
@@ -2550,31 +3138,30 @@ def run_gui() -> int:
 
         def _begin_restart(self) -> None:
             self.cancel_event.clear()
-            self._set_busy("restart", "Перезапуск…", display_name(self.cfg.get("strategy", "")), self.BLUE)
+            self._set_busy("restart", "Перезапуск…", short_display_name(self.cfg.get("strategy", "")), "blue")
             strategy = self.cfg.get("strategy", "")
             discord = bool(self.cfg.get("discord_enabled", False))
-            exclusions = list(self.cfg.get("exclusions") or [])
             boost = list(self.cfg.get("boost_domains") or [])
 
             def work():
                 assert self.engine is not None
                 self.engine.stop()
-                self.engine.start(strategy, discord, exclusions, boost)
+                self.engine.start(strategy, discord, boost)
                 return True
 
             self.submit(work, self._on_started, self._on_worker_error)
 
-        # ---------------- пользовательские исключения и Boost ----------------
-
-        def _refresh_exclusions_list(self) -> None:
-            self.lst_excl.delete(0, "end")
-            for host in self.cfg.get("exclusions") or []:
-                self.lst_excl.insert("end", host)
+        # ---------------- Boost ----------------
 
         def _refresh_boost_list(self) -> None:
+            if not hasattr(self, "lst_boost"):
+                return
             self.lst_boost.delete(0, "end")
-            for host in self.cfg.get("boost_domains") or []:
+            items = list(self.cfg.get("boost_domains") or [])
+            for host in items:
                 self.lst_boost.insert("end", host)
+            if hasattr(self, "var_boost_empty"):
+                self.var_boost_empty.set("" if items else "Пока пусто — добавьте домен или ссылку выше.")
 
         def _domain_restart_or_idle(self) -> None:
             if self.engine is not None and self.engine.is_running():
@@ -2582,64 +3169,11 @@ def run_gui() -> int:
             else:
                 self._refresh_idle()
 
-        def on_add_exclusion(self) -> None:
-            if self.busy:
-                return
-            raw = self.var_excl.get()
-            host = normalize_exclusion(raw)
-            if not host:
-                messagebox.showwarning(
-                    APP_NAME,
-                    "Не удалось распознать адрес.\n\n"
-                    "Введите домен или ссылку, например:\n"
-                    "example.com\n"
-                    "https://example.com/",
-                    parent=self.tk,
-                )
-                return
-            exclusions = list(self.cfg.get("exclusions") or [])
-            boost = list(self.cfg.get("boost_domains") or [])
-            if host in exclusions:
-                self._append_log(f"Уже в исключениях: {host}")
-                self.var_excl.set("")
-                return
-            exclusions.append(host)
-            moved = host in boost
-            if moved:
-                boost = [x for x in boost if x != host]
-                self.cfg["boost_domains"] = boost
-            self.cfg["exclusions"] = exclusions
-            save_config(self.cfg)
-            self.var_excl.set("")
-            self._refresh_exclusions_list()
-            self._refresh_boost_list()
-            self._append_log(f"Добавлено в исключения: {host} (zapret не обрабатывает этот сайт)")
-            if moved:
-                self._append_log(f"Убрано из Boost: {host}")
-            self._domain_restart_or_idle()
-
-        def on_remove_exclusion(self) -> None:
-            if self.busy:
-                return
-            sel = self.lst_excl.curselection()
-            if not sel:
-                return
-            idx = int(sel[0])
-            exclusions = list(self.cfg.get("exclusions") or [])
-            if idx < 0 or idx >= len(exclusions):
-                return
-            removed = exclusions.pop(idx)
-            self.cfg["exclusions"] = exclusions
-            save_config(self.cfg)
-            self._refresh_exclusions_list()
-            self._append_log(f"Удалено из исключений: {removed}")
-            self._domain_restart_or_idle()
-
         def on_add_boost(self) -> None:
             if self.busy:
                 return
             raw = self.var_boost.get()
-            host = normalize_exclusion(raw)
+            host = normalize_domain(raw)
             if not host:
                 messagebox.showwarning(
                     APP_NAME,
@@ -2651,7 +3185,6 @@ def run_gui() -> int:
                 )
                 return
             boost = list(self.cfg.get("boost_domains") or [])
-            exclusions = list(self.cfg.get("exclusions") or [])
             if host in boost:
                 self._append_log(f"Уже в Boost: {host}")
                 self.var_boost.set("")
@@ -2661,18 +3194,11 @@ def run_gui() -> int:
                 self.var_boost.set("")
                 return
             boost.append(host)
-            moved = host in exclusions
-            if moved:
-                exclusions = [x for x in exclusions if x != host]
-                self.cfg["exclusions"] = exclusions
             self.cfg["boost_domains"] = boost
             save_config(self.cfg)
             self.var_boost.set("")
             self._refresh_boost_list()
-            self._refresh_exclusions_list()
             self._append_log(f"Добавлено в Boost: {host} (zapret обрабатывает этот сайт)")
-            if moved:
-                self._append_log(f"Убрано из исключений: {host}")
             self._domain_restart_or_idle()
 
         def on_remove_boost(self) -> None:
@@ -2706,13 +3232,12 @@ def run_gui() -> int:
             self.cfg["discord_enabled"] = bool(self.var_discord.get())
             save_config(self.cfg)
             discord = bool(self.cfg["discord_enabled"])
-            exclusions = list(self.cfg.get("exclusions") or [])
             boost = list(self.cfg.get("boost_domains") or [])
             prev_strategy = self.cfg.get("strategy", "")
             was_running = bool(self.engine.is_running())
             total = len(names_to_test)
             self.cancel_event.clear()
-            self._set_busy(task, status_text, "Проверяю доступность интернета", self.BLUE)
+            self._set_busy(task, status_text, "Проверяю доступность интернета", "blue")
 
             def work():
                 self._stop_for_tests(kill_official)
@@ -2729,29 +3254,37 @@ def run_gui() -> int:
                 for idx, fn in enumerate(names_to_test, 1):
                     if self.cancel_event.is_set():
                         break
-                    self.post_call(
-                        lambda i=idx, name=fn, t=total: self.var_sub.set(
-                            f"Проверка {i}/{t}: {display_name(name)}"
+
+                    def show_step(i=idx, name=fn, t=total):
+                        self.var_sub.set(
+                            f"Проверено {i - 1} из {t}: проверяю {short_display_name(name)}…"
                         )
-                    )
-                    ok, ms, err = self._test_one_strategy(fn, discord, exclusions, boost)
+                        self._update_progress(i - 1, t)
+
+                    self.post_call(show_step)
+                    ok, ms, err = self._test_one_strategy(fn, discord, boost)
                     if ok is None:
                         break
                     tested_count += 1
                     if ok:
                         ok_count += 1
-                    self.post_call(lambda name=fn, res=ok, t=ms: self._apply_test_result(name, res, t))
+
+                    def finish_step(name=fn, res=ok, t=ms, i=idx):
+                        self._apply_test_result(name, res, t)
+                        self._update_progress(i, total)
+
+                    self.post_call(finish_step)
                     if ok:
                         suffix = f" ({ms / 1000:.1f} с)" if ms is not None else ""
-                        self.post_log(f"Проверка: «{display_name(fn)}» — работает{suffix}")
+                        self.post_log(f"Проверка: «{short_display_name(fn)}» — работает{suffix}")
                     else:
                         suffix = f" ({err})" if err else ""
-                        self.post_log(f"Проверка: «{display_name(fn)}» — не работает{suffix}")
+                        self.post_log(f"Проверка: «{short_display_name(fn)}» — не работает{suffix}")
                 cancelled = self.cancel_event.is_set()
                 if not cancelled and was_running and prev_strategy and self.engine is not None:
                     # Возвращаем обход в рабочее состояние, если он был запущен до проверки.
                     try:
-                        self.engine.start(prev_strategy, discord, exclusions, boost)
+                        self.engine.start(prev_strategy, discord, boost)
                     except Exception as exc:  # noqa: BLE001
                         self.post_log("Не удалось вернуть прежнюю стратегию: " + str(exc).replace("\n", " "))
                 return {"cancelled": cancelled, "count": tested_count, "ok": ok_count, "total": total}
@@ -2805,10 +3338,9 @@ def run_gui() -> int:
             self.cfg["discord_enabled"] = bool(self.var_discord.get())
             save_config(self.cfg)
             discord = bool(self.cfg["discord_enabled"])
-            exclusions = list(self.cfg.get("exclusions") or [])
             boost = list(self.cfg.get("boost_domains") or [])
             self.cancel_event.clear()
-            self._set_busy("auto", "Подбор стратегии…", "Проверяю доступность интернета", self.BLUE)
+            self._set_busy("auto", "Подбор стратегии…", "Проверяю доступность интернета", "blue")
 
             def work():
                 self._stop_for_tests(kill_official)
@@ -2825,26 +3357,34 @@ def run_gui() -> int:
                 for idx, fn in enumerate(order, 1):
                     if self.cancel_event.is_set():
                         return None
-                    self.post_call(
-                        lambda i=idx, name=fn, t=total: self.var_sub.set(
-                            f"Проверка {i}/{t}: {display_name(name)}"
+
+                    def show_step(i=idx, name=fn, t=total):
+                        self.var_sub.set(
+                            f"Проверено {i - 1} из {t}: проверяю {short_display_name(name)}…"
                         )
-                    )
-                    ok, ms, err = self._test_one_strategy(fn, discord, exclusions, boost)
+                        self._update_progress(i - 1, t)
+
+                    self.post_call(show_step)
+                    ok, ms, err = self._test_one_strategy(fn, discord, boost)
                     if ok is None:
                         return None
-                    self.post_call(lambda name=fn, res=ok, t=ms: self._apply_test_result(name, res, t))
+
+                    def finish_step(name=fn, res=ok, t=ms, i=idx):
+                        self._apply_test_result(name, res, t)
+                        self._update_progress(i, total)
+
+                    self.post_call(finish_step)
                     if ok:
                         self.post_log(
-                            f"Автоподбор: YouTube работает на «{display_name(fn)}» (проверено {idx}/{total})."
+                            f"Автоподбор: YouTube и Twitch работают на «{short_display_name(fn)}» (проверено {idx}/{total})."
                         )
                         return fn
                     suffix = f" ({err})" if err else ""
-                    self.post_log(f"Автоподбор: «{display_name(fn)}» не подошла{suffix}.")
+                    self.post_log(f"Автоподбор: «{short_display_name(fn)}» не подошла{suffix}.")
                 if self.cancel_event.is_set():
                     return None
                 raise EngineError(
-                    "Не удалось подобрать стратегию: YouTube не открылся ни с одной из "
+                    "Не удалось подобрать стратегию: YouTube и Twitch не открылись ни с одной из "
                     f"{total} стратегий.\nПроверьте интернет или попробуйте позже."
                 )
 
@@ -2872,7 +3412,7 @@ def run_gui() -> int:
             self._append_log("ОШИБКА автоподбора: " + msg.replace("\n", " "))
             self.var_status.set("Ошибка")
             self.var_sub.set("Подбор не удался")
-            self._set_dot(self.RED)
+            self._set_dot("red")
             messagebox.showerror(APP_NAME, msg)
 
         # ---------------- периодический мониторинг процесса ----------------
@@ -2922,6 +3462,12 @@ def run_gui() -> int:
                     self.engine.stop()
                 except Exception:
                     pass
+            try:
+                g = self.tk.geometry()
+                if re.match(r"^\d+x\d+(?:[+-]-?\d+[+-]-?\d+)?$", g):
+                    self.cfg["window_geometry"] = g
+            except Exception:
+                pass
             save_config(self.cfg)
             self.tk.destroy()
 
