@@ -31,7 +31,7 @@ from ctypes import wintypes
 from pathlib import Path
 
 APP_NAME = "Zapret Lite"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 DEFAULT_ROOT_NAME = "zapret-discord-youtube-2.0.0"
 BUNDLED_ZAPRET_NAME = "zapret_base"
 BUNDLED_ZAPRET_VERSION = "2.0.0-lite1"
@@ -167,8 +167,19 @@ SAFE_EXCLUDE_DOMAINS = [
     "minecraft-services.net",
 ]
 
+# Deadlock / Better Builds: сайт и его CDN. Без обработки zapret большой app.js
+# зависает на ~24 КБ, поэтому домены всегда идут через zapret (не исключаются).
+DEADLOCK_DOMAINS = [
+    "builds.braydendwyer.com",
+    "relay.blackmore.academy",
+    "relay-data.blackmore.academy",
+    "builds.blackmore.academy",
+]
+
 # Пользовательские исключения по умолчанию (можно менять в окне программы).
-DEFAULT_EXCLUSIONS = ["builds.braydendwyer.com"]
+DEFAULT_EXCLUSIONS: list[str] = []
+# В версиях 1.2.1 и ниже builds.braydendwyer.com добавлялся в исключения по умолчанию.
+LEGACY_DEFAULT_EXCLUSIONS = ["builds.braydendwyer.com"]
 
 _HOST_RE = re.compile(
     r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
@@ -467,6 +478,7 @@ def load_config(root_hint: str | None = None) -> dict:
         "strategy_status": {},
         "strategies_source": "auto",
         "strategies_dir": "",
+        "check_version": 1,
     }
     try:
         if CONFIG_PATH.is_file():
@@ -475,6 +487,12 @@ def load_config(root_hint: str | None = None) -> dict:
                 cfg.update({k: data[k] for k in cfg if k in data})
     except Exception:
         pass
+    try:
+        old_check_version = int(cfg.get("check_version") or 1)
+    except (TypeError, ValueError):
+        old_check_version = 1
+    needs_migration = old_check_version < 2
+    cfg["check_version"] = 2
     root = detect_zapret_root(cfg.get("root") or root_hint)
     if root is not None:
         cfg["root"] = str(root)
@@ -482,6 +500,10 @@ def load_config(root_hint: str | None = None) -> dict:
     raw_excl = cfg.get("exclusions", [])
     if not isinstance(raw_excl, list):
         raw_excl = list(DEFAULT_EXCLUSIONS)
+    if needs_migration and isinstance(raw_excl, list):
+        # Старый дефолт: builds.braydendwyer.com исключался, из-за чего не
+        # скачивался app.js Better Builds. Теперь домен всегда обрабатывается.
+        raw_excl = [x for x in raw_excl if normalize_exclusion(str(x)) not in LEGACY_DEFAULT_EXCLUSIONS]
     clean_excl: list[str] = []
     for item in raw_excl:
         h = normalize_exclusion(str(item))
@@ -535,7 +557,19 @@ def load_config(root_hint: str | None = None) -> dict:
                 "tested": str(rec.get("tested") or "—"),
                 "ms": int(ms) if isinstance(ms, (int, float)) else None,
             }
+    if needs_migration:
+        # ALT11 не проходит рукопожатие с builds.braydendwyer.com; выбираем
+        # проверенную FAKE TLS AUTO ALT (работают и YouTube, и Better Builds).
+        if (
+            cfg.get("strategy") == "general (ALT11).bat"
+            and "general (FAKE TLS AUTO ALT).bat" in names
+        ):
+            cfg["strategy"] = "general (FAKE TLS AUTO ALT).bat"
+            cfg["last_good"] = cfg["strategy"]
+        clean_status = {}
     cfg["strategy_status"] = clean_status
+    if needs_migration:
+        save_config(cfg)
     return cfg
 
 
@@ -725,6 +759,7 @@ def write_runtime_lists(root: Path, discord_enabled: bool, exclusions: list[str]
     general += ["googlevideo.com"]
     general += INSTAGRAM_DOMAINS
     general += TWITCH_DOMAINS
+    general += DEADLOCK_DOMAINS
     if discord_enabled:
         general += DISCORD_DOMAINS
     general = _dedupe(general)
@@ -978,6 +1013,8 @@ def youtube_ok(timeout: float = 4.0) -> bool:
         # Видео-CDNF: без рабочего googlevideo ролики не воспроизводятся,
         # даже если сайт YouTube и превью открываются.
         "https://redirector.googlevideo.com/generate_204",
+        # Deadlock / Better Builds: некоторые стратегии ломают рукопожатие с сайтом.
+        "https://builds.braydendwyer.com/",
     ]
     with ThreadPoolExecutor(max_workers=len(targets)) as pool:
         results = list(pool.map(lambda u: http_ok(u, timeout=timeout), targets))
@@ -1162,8 +1199,9 @@ class WinwsEngine:
 # ---------------------------------------------------------------------------
 
 AUTOSELECT_PRIORITY = [
-    "general (ALT11).bat",
     "general (FAKE TLS AUTO ALT).bat",
+    "general (ALT5).bat",
+    "general (ALT11).bat",
     "general (ALT4).bat",
     "general (FAKE TLS AUTO AL2).bat",  # на случай опечатки — отфильтруется
     "general (FAKE TLS AUTO ALT2).bat",
@@ -1280,6 +1318,9 @@ def run_selftest() -> int:
             google = (RUNTIME_DIR / "list-active-google.txt").read_text(encoding="utf-8").lower()
             report("stable.dl2.discordapp.net" not in google and "youtube.com" in google,
                    "active google list has no Discord and has YouTube")
+            report(all(d in gen_on for d in DEADLOCK_DOMAINS)
+                   and "builds.braydendwyer.com" not in (cfg.get("exclusions") or []),
+                   "deadlock domains boosted, legacy exclusion removed")
             args_alt = build_runtime_args("general (ALT11).bat", root, False, test_excl, active_dir)
             report(any(a.endswith("list-exclude-active.txt") for a in args_alt),
                    "runtime args reference generated exclude list")
@@ -1623,7 +1664,7 @@ def run_gui() -> int:
             self.btn_del_excl.grid(row=0, column=1, sticky="n")
             ttk.Label(
                 c4,
-                text="Вставьте ссылку или домен (например, https://builds.braydendwyer.com/)\n"
+                text="Вставьте ссылку или домен (например, https://example.com/)\n"
                      "и нажмите «Добавить». Трафик этого сайта пойдёт мимо zapret.",
                 style="CardMuted.TLabel",
                 justify="left",
@@ -2270,8 +2311,8 @@ def run_gui() -> int:
                     APP_NAME,
                     "Не удалось распознать адрес.\n\n"
                     "Введите домен или ссылку, например:\n"
-                    "builds.braydendwyer.com\n"
-                    "https://builds.braydendwyer.com/",
+                    "example.com\n"
+                    "https://example.com/",
                     parent=self.tk,
                 )
                 return

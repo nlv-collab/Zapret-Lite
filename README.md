@@ -3,7 +3,7 @@
 Лёгкий менеджер обхода DPI для Windows на базе **zapret 2.0.0 / winws2**.
 Один `.exe`, без установки и без официального Zapret Manager.
 
-**Актуальная версия: 1.2.1** · [Скачать](https://github.com/nlv-collab/Zapret-Lite/releases/latest)
+**Актуальная версия: 1.2.2** · [Скачать](https://github.com/nlv-collab/Zapret-Lite/releases/latest)
 
 ## Возможности
 
@@ -11,7 +11,8 @@
 - **Переключатель Discord**:
   - **выключен** (по умолчанию) — Discord не обрабатывается zapret и не конфликтует с GearUP Booster: убраны профили Discord Voice/Media, порты и домены Discord;
   - **включён** — Discord обрабатывается zapret (GearUP для Discord не нужен).
-- **YouTube, Instagram и Twitch** работают всегда, без отдельных переключателей. Проверка YouTube включает сайт, превью и видеосервер `googlevideo` (`redirector.googlevideo.com/generate_204`).
+- **YouTube, Instagram, Twitch и Deadlock Better Builds** работают всегда, без отдельных переключателей. Проверка стратегии включает сайт YouTube, превью, видеосервер `googlevideo` (`redirector.googlevideo.com/generate_204`) и сайт Better Builds (`builds.braydendwyer.com`).
+- **Deadlock / Better Builds**: домены `builds.braydendwyer.com`, `relay.blackmore.academy`, `relay-data.blackmore.academy`, `builds.blackmore.academy` всегда обрабатываются zapret (без этого большой `app.js` зависал на ~24 КБ). Рабочие стратегии для них — `FAKE TLS AUTO ALT` и `ALT5`; `ALT11` и `ALT4` не проходят рукопожатие с сайтом. Автоподбор начинает с `FAKE TLS AUTO ALT`.
 - **Таблица стратегий** (24 встроенные):
   - статус проверки: ✓ работает / ✗ не работает / — не проверялась;
   - время последней проверки;
@@ -21,7 +22,7 @@
   - ручной выбор папки кнопкой «Выбрать папку…» — подходит папка `zapret-discord-youtube-…` с `bin\winws2.exe` и/или папка с файлами `general*.bat`;
   - кнопка «Встроенные» возвращает 24 встроенные стратегии;
   - если внешние стратегии были вручную очищены от Discord-профилей, при включённом Discord недостающие профили Voice/Media берутся из встроенных шаблонов.
-- **Исключения** — адреса и домены, которые zapret не должен обрабатывать. Принимаются ссылки и домены, например `https://builds.braydendwyer.com/` или `builds.braydendwyer.com`. `builds.braydendwyer.com` уже добавлен по умолчанию.
+- **Исключения** — адреса и домены, которые zapret не должен обрабатывать. Принимаются ссылки и домены, например `https://example.com/` или `example.com`. По умолчанию список пуст; домены Deadlock / Better Builds не исключайте — им нужна обработка zapret.
 - **Один экземпляр** программы и проверка запущенного официального Zapret Manager (предложит его закрыть).
 
 ## Чего здесь нет
@@ -30,7 +31,7 @@
 
 ## Запуск
 
-1. Скачайте `Zapret-Lite-1.2.1.zip` из раздела **Releases** и распакуйте (или возьмите один `Zapret Lite.exe`).
+1. Скачайте `Zapret-Lite-1.2.2.zip` из раздела **Releases** и распакуйте (или возьмите один `Zapret Lite.exe`).
 2. Запустите `Zapret Lite.exe`. Windows запросит права администратора — они нужны для `winws2` и драйвера WinDivert.
 3. При первом запуске на новом ПК встроенный zapret распакуется в `C:\ProgramData\ZapretLite\zapret` (путь без кириллицы).
 4. Если запущен официальный Zapret Manager, программа предложит его закрыть — два менеджера одновременно работать не должны.
@@ -40,7 +41,7 @@
 ## Как это устроено
 
 - Оригинальные `.bat` и списки в папке zapret не изменяются. Программа сама собирает аргументы `winws2` из шаблонов стратегий и генерирует рабочие списки в `%LOCALAPPDATA%\ZapretLite\runtime\`.
-- Используются только доменные профили: `Domain Quic`, `Domain TLS`, `Youtube` и Discord-профили при включённом Discord. Профиль `GooglevideoWS` (wssize) отключён: на ряде сетей он ломал загрузку видео YouTube; `googlevideo.com` обрабатывается профилями `Youtube` и `Domain TLS`. Профили по IP-адресам (`IP Quic`, `IP TLS`) и GameFilter отключены.
+- Используются только доменные профили: `Domain Quic`, `Domain TLS`, `Youtube` и Discord-профили при включённом Discord. Профиль `GooglevideoWS` (wssize) отключён: на ряде сетей он ломал загрузку видео YouTube; `googlevideo.com` обрабатывается профилями `Youtube` и `Domain TLS`. Профили по IP-адресам (`IP Quic`, `IP TLS`) и GameFilter отключены. Домены Deadlock / Better Builds всегда входят в активный общий список и обрабатываются профилем `Domain TLS`.
 - При выключенном Discord из активного списка доменов убираются все Discord-домены, а порты Discord не попадают в захват `winws2`.
 - При смене папки стратегий сохранённые статусы проверки сбрасываются, чтобы не показывать устаревшие результаты.
 - Настройки и статусы: `%LOCALAPPDATA%\ZapretLite\config.json`
