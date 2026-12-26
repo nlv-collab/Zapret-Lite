@@ -31,8 +31,18 @@ from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from pathlib import Path
 
+try:  # Трей: при отсутствии pystray программа работает и без него.
+    import pystray
+    from PIL import Image as _PilImage
+
+    TRAY_AVAILABLE = True
+except Exception:  # noqa: BLE001
+    pystray = None  # type: ignore[assignment]
+    _PilImage = None  # type: ignore[assignment]
+    TRAY_AVAILABLE = False
+
 APP_NAME = "Zapret Lite"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 GITHUB_URL = "https://github.com/nlv-collab/Zapret-Lite"
 DEFAULT_ROOT_NAME = "zapret-discord-youtube-2.0.0"
 BUNDLED_ZAPRET_NAME = "zapret_base"
@@ -1431,6 +1441,7 @@ def run_selftest() -> int:
         boost = list(cfg.get("boost_domains") or [])
         report(isinstance(cfg.get("boost_domains"), list), "config: boost_domains list")
         report("exclusions" not in cfg, "config: user exclusions removed (1.4.0)")
+        report(TRAY_AVAILABLE, "tray: pystray + Pillow available")
 
         def check_set(label: str, tdir: Path, set_names: list[str], require_discord_on: bool) -> None:
             for mode in (False, True):
@@ -1675,9 +1686,16 @@ def run_gui() -> int:
             self._status_key = "grey"
             self._discord_disabled = False
             self.filter_var = tk.StringVar(value="all")
+            self.tray_icon = None
+            self._hidden_in_tray = False
+            self._tray_hint_shown = False
+            self._recovery_times: list[float] = []
+            self._quit_in_progress = False
+            self._quit_done = False
 
             self._build_ui()
             self._refresh_idle()
+            self._init_tray()
             self.post_log(f"{APP_NAME} {APP_VERSION} запущен.")
             src_text = str(self.templates_dir) if self.templates_dir is not None else "встроенные"
             self.post_log(f"Папка стратегий: {src_text} ({len(self.names)} шт.).")
@@ -2008,10 +2026,19 @@ def run_gui() -> int:
                 text="YouTube, Twitch, Instagram и билды Deadlock — всегда. Discord — по переключателю.",
                 style="Sub.TLabel",
             ).pack(anchor="w", pady=(2, 0))
-            self.btn_theme = ttk.Button(
-                head, text="Тёмная тема", style="Small.TButton", command=self.on_toggle_theme
+            head_right = ttk.Frame(head)
+            head_right.grid(row=0, column=1, sticky="ne", padx=(12, 0), pady=(4, 0))
+            self.btn_tray = ttk.Button(
+                head_right,
+                text="В трей" if TRAY_AVAILABLE else "Свернуть",
+                style="Small.TButton",
+                command=self.hide_to_tray,
             )
-            self.btn_theme.grid(row=0, column=1, sticky="ne", padx=(12, 0), pady=(4, 0))
+            self.btn_tray.pack(side="left", padx=(0, 6))
+            self.btn_theme = ttk.Button(
+                head_right, text="Тёмная тема", style="Small.TButton", command=self.on_toggle_theme
+            )
+            self.btn_theme.pack(side="left")
 
             self.nb = ttk.Notebook(outer)
             self.nb.pack(fill="both", expand=True)
@@ -2037,16 +2064,20 @@ def run_gui() -> int:
                 st_text, textvariable=self.var_status, style="Card.TLabel", font=("Segoe UI Semibold", 13)
             ).pack(anchor="w")
             ttk.Label(st_text, textvariable=self.var_sub, style="CardMuted.TLabel").pack(anchor="w")
-            self.btn_main = ttk.Button(c1, text="Запустить", style="Start.TButton", width=15, command=self.on_main)
+            self.btn_main = ttk.Button(c1, text="Запустить", style="Start.TButton", width=17, command=self.on_main)
             self.btn_main.grid(row=0, column=1, sticky="e", padx=(12, 0))
-            self.btn_diag = ttk.Button(
-                c1, text="Диагностика", style="Small.TButton", width=15, command=self.on_diagnostics
+            self.btn_auto_top = ttk.Button(
+                c1, text="Подобрать и запустить", style="Primary.TButton", width=17, command=self.on_auto
             )
-            self.btn_diag.grid(row=1, column=1, sticky="e", padx=(12, 0), pady=(6, 0))
+            self.btn_auto_top.grid(row=1, column=1, sticky="e", padx=(12, 0), pady=(6, 0))
+            self.btn_diag = ttk.Button(
+                c1, text="Диагностика", style="Small.TButton", width=17, command=self.on_diagnostics
+            )
+            self.btn_diag.grid(row=2, column=1, sticky="e", padx=(12, 0), pady=(6, 0))
             self.progress = ttk.Progressbar(
                 c1, style="Accent.Horizontal.TProgressbar", mode="determinate", maximum=100
             )
-            self.progress.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+            self.progress.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 0))
             self.progress.grid_remove()
 
             # Discord
@@ -2125,6 +2156,7 @@ def run_gui() -> int:
             self.tree_strategies.grid(row=0, column=0, sticky="ew")
             tree_sb.grid(row=0, column=1, sticky="ns")
             self.tree_strategies.bind("<<TreeviewSelect>>", self.on_strategy_selected)
+            self.tree_strategies.bind("<Double-1>", self.on_strategy_double_click)
 
             btn_row = ttk.Frame(c3, style="Card.TFrame")
             btn_row.grid(row=2, column=0, sticky="ew", pady=(10, 0))
@@ -2172,6 +2204,7 @@ def run_gui() -> int:
             ttk.Label(
                 c3,
                 text="✓ работает · ✗ не работает · — не проверялась. Проверка: YouTube, видеосервер, Twitch и билды Deadlock.\n"
+                     "Двойной клик по стратегии — переключиться на неё (если обход выключен — запустить).\n"
                      "«Проверить все» занимает 1–2 минуты; «Подобрать и запустить» идёт по списку до первой рабочей.",
                 style="CardSmall.TLabel",
                 justify="left",
@@ -2693,6 +2726,12 @@ def run_gui() -> int:
                 self.btn_auto.configure(state="normal", text="Отмена")
             else:
                 self.btn_auto.configure(state=state_btn, text="Подобрать и запустить")
+            # Верхняя кнопка автоподбора: во время «Проверить все»/диагностики недоступна,
+            # во время самого автоподбора превращается в «Отмена».
+            if self.task == "auto":
+                self.btn_auto_top.configure(state="normal", text="Отмена")
+            else:
+                self.btn_auto_top.configure(state=state_btn, text="Подобрать и запустить")
 
         def _refresh_idle(self) -> None:
             if self.busy:
@@ -2721,7 +2760,9 @@ def run_gui() -> int:
             else:
                 self._set_dot("grey")
                 self.var_status.set("Остановлено")
-                self.var_sub.set("Нажмите «Запустить»")
+                st = self.cfg.get("strategy", "")
+                chosen = short_display_name(st) if st else "Стратегия не выбрана"
+                self.var_sub.set(f"{chosen} · нажмите «Запустить»")
                 self.btn_main.configure(text="Запустить", style="Start.TButton")
             self._refresh_strategy_tree()
 
@@ -2762,6 +2803,150 @@ def run_gui() -> int:
             msg = str(exc) or exc.__class__.__name__
             self._append_log("ОШИБКА: " + msg.replace("\n", " "))
             messagebox.showerror(APP_NAME, msg)
+
+        # ---------------- трей ----------------
+
+        def _init_tray(self) -> None:
+            if not TRAY_AVAILABLE:
+                return
+            try:
+                ico = resource_dir("app.ico")
+                image = _PilImage.open(ico).convert("RGBA")
+
+                def on_show(icon=None, item=None):
+                    self.post_call(self.show_from_tray)
+
+                def on_toggle(icon=None, item=None):
+                    self.post_call(self._tray_toggle_bypass)
+
+                def on_quit(icon=None, item=None):
+                    self.post_call(self._quit_from_tray)
+
+                menu = pystray.Menu(
+                    pystray.MenuItem("Открыть Zapret Lite", on_show, default=True),
+                    pystray.MenuItem(
+                        lambda item: "Остановить обход" if self._engine_running() else "Запустить обход",
+                        on_toggle,
+                    ),
+                    pystray.Menu.SEPARATOR,
+                    pystray.MenuItem("Выход", on_quit),
+                )
+                self.tray_icon = pystray.Icon("ZapretLite", image, APP_NAME, menu)
+                threading.Thread(target=self._run_tray, daemon=True, name="ZapretLiteTray").start()
+            except Exception as exc:  # noqa: BLE001
+                self.tray_icon = None
+                self.post_log("Трей недоступен: " + str(exc)[:160])
+
+        def _run_tray(self) -> None:
+            try:
+                icon = self.tray_icon
+                if icon is not None:
+                    icon.run()
+            except Exception:
+                pass
+
+        def _engine_running(self) -> bool:
+            try:
+                return bool(self.engine is not None and self.engine.is_running())
+            except Exception:
+                return False
+
+        def _stop_tray(self) -> None:
+            icon = self.tray_icon
+            self.tray_icon = None
+            if icon is not None:
+                try:
+                    icon.stop()
+                except Exception:
+                    pass
+
+        def _notify_tray(self, text: str, title: str = APP_NAME) -> None:
+            icon = self.tray_icon
+            if icon is None:
+                return
+            try:
+                icon.notify(text, title)
+            except Exception:
+                pass
+
+        def hide_to_tray(self) -> None:
+            if self.tray_icon is None:
+                try:
+                    self.tk.iconify()
+                except Exception:
+                    pass
+                return
+            try:
+                self.tk.withdraw()
+            except Exception:
+                pass
+            self._hidden_in_tray = True
+            self._append_log("Окно свёрнуто в трей.")
+            if not self._tray_hint_shown:
+                self._tray_hint_shown = True
+                self._notify_tray(
+                    "Zapret Lite работает в трее. Двойной клик по значку — открыть окно."
+                )
+
+        def show_from_tray(self) -> None:
+            self._hidden_in_tray = False
+            try:
+                self.tk.deiconify()
+                self.tk.state("normal")
+                self.tk.lift()
+                self.tk.focus_force()
+            except Exception:
+                pass
+            self._refresh_idle()
+
+        def _tray_toggle_bypass(self) -> None:
+            if self.busy:
+                return
+            self.on_main()
+
+        def _quit_from_tray(self) -> None:
+            if self._quit_in_progress:
+                return
+            self._quit_in_progress = True
+            self._append_log("Выход из программы…")
+            if self.busy:
+                if self.task in self.TEST_TASKS:
+                    self.cancel_event.set()
+                self.tk.after(150, self._finish_quit_when_idle)
+            else:
+                self._quit_app()
+
+        def _finish_quit_when_idle(self) -> None:
+            if self.busy:
+                self.tk.after(150, self._finish_quit_when_idle)
+                return
+            self._quit_app()
+
+        def _save_window_state(self) -> None:
+            try:
+                g = self.tk.geometry()
+                if re.match(r"^\d+x\d+(?:[+-]-?\d+[+-]-?\d+)?$", g):
+                    self.cfg["window_geometry"] = g
+            except Exception:
+                pass
+
+        def _quit_app(self) -> None:
+            if self._quit_done:
+                return
+            self._quit_done = True
+            try:
+                if self.engine is not None and self.engine.is_running():
+                    self._append_log("Завершение работы: останавливаю winws2…")
+                    self.engine.stop()
+            except Exception:
+                pass
+            self._stop_tray()
+            self._save_window_state()
+            save_config(self.cfg)
+            try:
+                self.tk.destroy()
+            except Exception:
+                pass
 
         # ---------------- проверка официального менеджера ----------------
 
@@ -3010,21 +3195,58 @@ def run_gui() -> int:
         # ---------------- стратегии: выбор, проверка, статусы ----------------
 
         def on_strategy_selected(self, _event=None) -> None:
+            """Одиночный клик только выделяет строку.
+
+            При работающем обходе стратегия не меняется (переключение — двойным кликом).
+            При остановленном обходе выбранная строка запоминается для кнопки «Запустить».
+            """
             if self.busy or self._updating_tree:
                 return
             sel = self.tree_strategies.selection()
             if not sel:
                 return
             filename = sel[0]
-            if filename not in self.names or filename == self.cfg.get("strategy"):
+            if filename not in self.names:
+                return
+            if self.engine is not None and self.engine.is_running():
+                return
+            if filename == self.cfg.get("strategy"):
                 return
             self.cfg["strategy"] = filename
             save_config(self.cfg)
-            self._append_log("Выбрана стратегия: " + display_name(filename))
+            chosen = short_display_name(filename)
+            if not self.crashed:
+                self.var_sub.set(f"{chosen} · нажмите «Запустить»")
+
+        def on_strategy_double_click(self, event) -> None:
+            """Двойной клик — вручную переключиться на стратегию (или запустить её)."""
+            if self.busy:
+                return
+            row = self.tree_strategies.identify_row(event.y)
+            if not row or row not in self.names:
+                return
+            self._updating_tree = True
+            try:
+                self.tree_strategies.selection_set(row)
+                self.tree_strategies.focus(row)
+            finally:
+                self._updating_tree = False
+            self._switch_to_strategy(row)
+
+        def _switch_to_strategy(self, filename: str) -> None:
+            if self.busy or filename not in self.names:
+                return
+            changed = filename != self.cfg.get("strategy")
+            self.cfg["strategy"] = filename
+            save_config(self.cfg)
+            if changed:
+                self._append_log("Переключение на стратегию: " + display_name(filename))
             if self.engine is not None and self.engine.is_running():
                 self._begin_restart()
-            else:
-                self._refresh_idle()
+                return
+            if not self._official_prompt():
+                return
+            self._begin_start(self._consume_kill_flag())
 
         def _strategy_status_text(self, filename: str) -> tuple[str, str, str]:
             rec = (self.cfg.get("strategy_status") or {}).get(filename)
@@ -3074,16 +3296,17 @@ def run_gui() -> int:
                         self.tree_strategies.move(fn, "", idx)
                     else:
                         self.tree_strategies.insert("", idx, iid=fn, values=vals, tags=(tag,))
+                # Сохраняем выбор пользователя (одиночный клик), если строка ещё видна
+                # в текущем фильтре. Если выбора нет — выделяем текущую стратегию.
                 cur = self.cfg.get("strategy")
-                if cur in want:
-                    sel = self.tree_strategies.selection()
-                    if not sel or sel[0] != cur:
-                        self.tree_strategies.selection_set(cur)
+                sel = self.tree_strategies.selection()
+                if sel and sel[0] in want:
+                    pass
+                elif cur in want:
+                    self.tree_strategies.selection_set(cur)
                     self.tree_strategies.see(cur)
-                else:
-                    sel = self.tree_strategies.selection()
-                    if sel:
-                        self.tree_strategies.selection_remove(*sel)
+                elif sel:
+                    self.tree_strategies.selection_remove(*sel)
             finally:
                 self._updating_tree = False
 
@@ -3134,6 +3357,7 @@ def run_gui() -> int:
             if self.task in self.TEST_TASKS and self.busy:
                 self.cancel_event.set()
                 self.btn_auto.configure(text="Отмена…", state="disabled")
+                self.btn_auto_top.configure(text="Отмена…", state="disabled")
                 self._append_log("Отмена проверки…")
 
         def _begin_restart(self) -> None:
@@ -3334,25 +3558,44 @@ def run_gui() -> int:
                 return
             if not self._official_prompt():
                 return
-            kill_official = self._consume_kill_flag()
+            self._start_auto_select(self._consume_kill_flag(), recovery=False)
+
+        def _start_auto_select(self, kill_official: bool, recovery: bool = False) -> None:
+            if self.root_path is None or self.engine is None:
+                return
             self.cfg["discord_enabled"] = bool(self.var_discord.get())
             save_config(self.cfg)
             discord = bool(self.cfg["discord_enabled"])
             boost = list(self.cfg.get("boost_domains") or [])
+            crashed_strategy = self.cfg.get("strategy", "")
+            prefix = "Автовосстановление" if recovery else "Автоподбор"
             self.cancel_event.clear()
-            self._set_busy("auto", "Подбор стратегии…", "Проверяю доступность интернета", "blue")
+            if recovery:
+                self._set_busy(
+                    "auto",
+                    "Автовосстановление…",
+                    "Обход остановился — подбираю другую стратегию",
+                    "orange",
+                )
+            else:
+                self._set_busy("auto", "Подбор стратегии…", "Проверяю доступность интернета", "blue")
 
             def work():
                 self._stop_for_tests(kill_official)
                 if self.cancel_event.is_set():
                     return None
-                self.post_log("Автоподбор: проверяю базовый интернет…")
+                self.post_log(f"{prefix}: проверяю базовый интернет…")
                 if not base_internet_ok(4.0):
                     raise EngineError(
                         "Базовый интернет недоступен (ya.ru не отвечает).\n"
                         "Проверьте подключение к сети и повторите."
                     )
                 order = candidate_order(self.cfg, self.names)
+                if recovery and crashed_strategy:
+                    # Сначала пробуем все остальные стратегии, упавшую — в последнюю очередь.
+                    order = [x for x in order if x != crashed_strategy] + (
+                        [crashed_strategy] if crashed_strategy in order else []
+                    )
                 total = len(order)
                 for idx, fn in enumerate(order, 1):
                     if self.cancel_event.is_set():
@@ -3376,11 +3619,11 @@ def run_gui() -> int:
                     self.post_call(finish_step)
                     if ok:
                         self.post_log(
-                            f"Автоподбор: YouTube и Twitch работают на «{short_display_name(fn)}» (проверено {idx}/{total})."
+                            f"{prefix}: YouTube и Twitch работают на «{short_display_name(fn)}» (проверено {idx}/{total})."
                         )
                         return fn
                     suffix = f" ({err})" if err else ""
-                    self.post_log(f"Автоподбор: «{short_display_name(fn)}» не подошла{suffix}.")
+                    self.post_log(f"{prefix}: «{short_display_name(fn)}» не подошла{suffix}.")
                 if self.cancel_event.is_set():
                     return None
                 raise EngineError(
@@ -3388,7 +3631,24 @@ def run_gui() -> int:
                     f"{total} стратегий.\nПроверьте интернет или попробуйте позже."
                 )
 
-            self.submit(work, self._on_auto_done, self._on_auto_error)
+            if recovery:
+                self.submit(work, self._on_recovery_done, self._on_recovery_error)
+            else:
+                self.submit(work, self._on_auto_done, self._on_auto_error)
+
+        def _apply_auto_choice(self, result: str) -> None:
+            self.cfg["strategy"] = result
+            self.cfg["last_good"] = result
+            save_config(self.cfg)
+            self.filter_var.set("all")
+            self._refresh_strategy_tree()
+            self._updating_tree = True
+            try:
+                if self.tree_strategies.exists(result):
+                    self.tree_strategies.selection_set(result)
+                    self.tree_strategies.see(result)
+            finally:
+                self._updating_tree = False
 
         def _on_auto_done(self, result) -> None:
             self.busy = False
@@ -3398,13 +3658,45 @@ def run_gui() -> int:
                 self.var_sub.set("Подбор отменён")
                 self._append_log("Автоподбор отменён.")
                 return
-            self.cfg["strategy"] = result
-            self.cfg["last_good"] = result
-            save_config(self.cfg)
+            self._apply_auto_choice(result)
             self._append_log("Автоподбор выбрал стратегию: " + display_name(result))
-            self._refresh_strategy_tree()
             # Запускаем найденную стратегию (официальный менеджер уже закрыт).
             self._begin_start(kill_official=False)
+
+        def _can_auto_recover(self) -> bool:
+            now = time.monotonic()
+            self._recovery_times = [t for t in self._recovery_times if now - t < 600.0]
+            return len(self._recovery_times) < 3
+
+        def _on_recovery_done(self, result) -> None:
+            self.busy = False
+            self.task = None
+            if result is None:
+                self.crashed = True
+                self.last_running = False
+                self._refresh_idle()
+                self.var_status.set("Обход остановился")
+                self.var_sub.set("Автовосстановление отменено — нажмите «Перезапустить»")
+                self._set_dot("red")
+                self._append_log("Автовосстановление отменено.")
+                return
+            self._apply_auto_choice(result)
+            self._append_log("Автовосстановление: переключился на стратегию " + display_name(result))
+            self._notify_tray("Обход восстановлен: " + short_display_name(result))
+            self._begin_start(kill_official=False)
+
+        def _on_recovery_error(self, exc: Exception) -> None:
+            self.crashed = True
+            self.last_running = False
+            self._clear_busy()
+            msg = str(exc) or exc.__class__.__name__
+            self._append_log("Автовосстановление не удалось: " + msg.replace("\n", " "))
+            self.var_status.set("Обход остановился")
+            self.var_sub.set("Не удалось переключиться — нажмите «Перезапустить»")
+            self._set_dot("red")
+            self._notify_tray(
+                "Не удалось восстановить обход. Откройте Zapret Lite и нажмите «Перезапустить»."
+            )
 
         def _on_auto_error(self, exc: Exception) -> None:
             self._clear_busy()
@@ -3434,18 +3726,39 @@ def run_gui() -> int:
                         )
                         if last_line:
                             self._append_log("winws2: " + last_line[:300])
-                    self._refresh_idle()
-                    try:
-                        self.tk.bell()
-                    except Exception:
-                        pass
+                    if self._can_auto_recover():
+                        self._recovery_times.append(time.monotonic())
+                        self._append_log(
+                            "Автовосстановление: подбираю другую рабочую стратегию…"
+                        )
+                        self._notify_tray(
+                            "Обход неожиданно остановился. Подбираю другую рабочую стратегию…"
+                        )
+                        self._refresh_idle()
+                        self._start_auto_select(False, recovery=True)
+                    else:
+                        self._append_log(
+                            "Автовосстановление: слишком частые остановки — нужно выбрать стратегию вручную."
+                        )
+                        self._notify_tray(
+                            "Обход остановился. Откройте Zapret Lite и выберите стратегию вручную."
+                        )
+                        self._refresh_idle()
+                        try:
+                            self.tk.bell()
+                        except Exception:
+                            pass
                 elif running != self.last_running:
                     self._refresh_idle()
             self.tk.after(1000, self._tick)
 
-        # ---------------- закрытие ----------------
+        # ---------------- закрытие и трей ----------------
 
         def on_close(self) -> None:
+            # Крестик окна прячет программу в трей: обход продолжает работать.
+            if self.tray_icon is not None and not self._quit_in_progress:
+                self.hide_to_tray()
+                return
             if self.busy:
                 if not getattr(self, "_close_wait_logged", False):
                     self._close_wait_logged = True
@@ -3454,22 +3767,14 @@ def run_gui() -> int:
                     self.cancel_event.set()
                 self.tk.after(150, self.on_close)
                 return
+            if self._quit_in_progress:
+                return
             if self.engine is not None and self.engine.is_running():
-                if not messagebox.askyesno(APP_NAME, "Остановить обход и закрыть Zapret Lite?", parent=self.tk):
+                if not messagebox.askyesno(
+                    APP_NAME, "Остановить обход и закрыть Zapret Lite?", parent=self.tk
+                ):
                     return
-                self._append_log("Завершение работы: останавливаю winws2…")
-                try:
-                    self.engine.stop()
-                except Exception:
-                    pass
-            try:
-                g = self.tk.geometry()
-                if re.match(r"^\d+x\d+(?:[+-]-?\d+[+-]-?\d+)?$", g):
-                    self.cfg["window_geometry"] = g
-            except Exception:
-                pass
-            save_config(self.cfg)
-            self.tk.destroy()
+            self._quit_app()
 
     root = tk.Tk()
     try:
