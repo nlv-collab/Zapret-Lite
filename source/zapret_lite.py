@@ -31,7 +31,7 @@ from ctypes import wintypes
 from pathlib import Path
 
 APP_NAME = "Zapret Lite"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 DEFAULT_ROOT_NAME = "zapret-discord-youtube-2.0.0"
 BUNDLED_ZAPRET_NAME = "zapret_base"
 BUNDLED_ZAPRET_VERSION = "2.0.0-lite1"
@@ -831,6 +831,14 @@ def build_runtime_args(
             if not a or a == "^":
                 continue
             low = a.lower()
+            # GooglevideoWS/wssize отключён (ломает загрузку видео YouTube на ряде
+            # сетей), поэтому его глобальные опции тоже не нужны.
+            if low in ("--wf-tcp-empty=1", "--ipcache-hostname=1") or low.startswith("--ipcache-hostname="):
+                continue
+            if low.startswith("--lua-init="):
+                base = _basename_arg(a)
+                if base in ("wssize-compensate.lua", "wssize-retry.lua"):
+                    continue
             if low.startswith("--wf-tcp-out="):
                 if "wf-tcp-out" not in added:
                     out.append("--wf-tcp-out=" + tcp_out)
@@ -881,9 +889,13 @@ def build_runtime_args(
         )
         is_ip = low_name in ("ip quic", "ip tls") or any(a.lower().startswith("--ipset=") for a in seg)
         is_game = low_name.startswith("gamefilter")
+        # GooglevideoWS (wssize-фокусы для WebSocket) ломает обычную загрузку
+        # видео с googlevideo.com: сайт открывается, а ролики — нет. Видео
+        # обрабатывают профили Youtube (list-active-google) и Domain TLS.
+        is_ws = low_name == "googlevideows"
         if is_discord and not discord_enabled:
             continue
-        if is_ip or is_game:
+        if is_ip or is_game or is_ws:
             continue
         rewritten = rewrite(seg)
         if not rewritten:
@@ -963,6 +975,9 @@ def youtube_ok(timeout: float = 4.0) -> bool:
     targets = [
         "https://www.youtube.com/generate_204",
         "https://i.ytimg.com/generate_204",
+        # Видео-CDNF: без рабочего googlevideo ролики не воспроизводятся,
+        # даже если сайт YouTube и превью открываются.
+        "https://redirector.googlevideo.com/generate_204",
     ]
     with ThreadPoolExecutor(max_workers=len(targets)) as pool:
         results = list(pool.map(lambda u: http_ok(u, timeout=timeout), targets))
@@ -1209,6 +1224,8 @@ def run_selftest() -> int:
                     try:
                         args = build_runtime_args(fn, root, mode, exclusions, tdir)
                         joined = " ".join(args).lower().replace(str(root).lower(), "")
+                        if "googlevideows" in joined or "wssize" in joined:
+                            bad.append(f"{fn}: остался GooglevideoWS/wssize")
                         if mode:
                             if require_discord_on and "discord" not in joined:
                                 bad.append(f"{fn}: нет Discord")

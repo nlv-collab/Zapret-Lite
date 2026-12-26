@@ -3,7 +3,7 @@
 Лёгкий менеджер обхода DPI для Windows на базе **zapret 2.0.0 / winws2**.
 Один `.exe`, без установки и без официального Zapret Manager.
 
-**Актуальная версия: 1.2.0** · [Скачать](https://github.com/nlv-collab/Zapret-Lite/releases/latest)
+**Актуальная версия: 1.2.1** · [Скачать](https://github.com/nlv-collab/Zapret-Lite/releases/latest)
 
 ## Возможности
 
@@ -11,7 +11,7 @@
 - **Переключатель Discord**:
   - **выключен** (по умолчанию) — Discord не обрабатывается zapret и не конфликтует с GearUP Booster: убраны профили Discord Voice/Media, порты и домены Discord;
   - **включён** — Discord обрабатывается zapret (GearUP для Discord не нужен).
-- **YouTube, Instagram и Twitch** работают всегда, без отдельных переключателей.
+- **YouTube, Instagram и Twitch** работают всегда, без отдельных переключателей. Проверка YouTube включает сайт, превью и видеосервер `googlevideo` (`redirector.googlevideo.com/generate_204`).
 - **Таблица стратегий** (24 встроенные):
   - статус проверки: ✓ работает / ✗ не работает / — не проверялась;
   - время последней проверки;
@@ -30,7 +30,7 @@
 
 ## Запуск
 
-1. Скачайте `Zapret-Lite-1.2.0.zip` из раздела **Releases** и распакуйте (или возьмите один `Zapret Lite.exe`).
+1. Скачайте `Zapret-Lite-1.2.1.zip` из раздела **Releases** и распакуйте (или возьмите один `Zapret Lite.exe`).
 2. Запустите `Zapret Lite.exe`. Windows запросит права администратора — они нужны для `winws2` и драйвера WinDivert.
 3. При первом запуске на новом ПК встроенный zapret распакуется в `C:\ProgramData\ZapretLite\zapret` (путь без кириллицы).
 4. Если запущен официальный Zapret Manager, программа предложит его закрыть — два менеджера одновременно работать не должны.
@@ -40,7 +40,7 @@
 ## Как это устроено
 
 - Оригинальные `.bat` и списки в папке zapret не изменяются. Программа сама собирает аргументы `winws2` из шаблонов стратегий и генерирует рабочие списки в `%LOCALAPPDATA%\ZapretLite\runtime\`.
-- Используются только доменные профили: `Domain Quic`, `Domain TLS`, `Youtube`, `GooglevideoWS` и Discord-профили при включённом Discord. Профили по IP-адресам (`IP Quic`, `IP TLS`) и GameFilter отключены.
+- Используются только доменные профили: `Domain Quic`, `Domain TLS`, `Youtube` и Discord-профили при включённом Discord. Профиль `GooglevideoWS` (wssize) отключён: на ряде сетей он ломал загрузку видео YouTube; `googlevideo.com` обрабатывается профилями `Youtube` и `Domain TLS`. Профили по IP-адресам (`IP Quic`, `IP TLS`) и GameFilter отключены.
 - При выключенном Discord из активного списка доменов убираются все Discord-домены, а порты Discord не попадают в захват `winws2`.
 - При смене папки стратегий сохранённые статусы проверки сбрасываются, чтобы не показывать устаревшие результаты.
 - Настройки и статусы: `%LOCALAPPDATA%\ZapretLite\config.json`
