@@ -17,6 +17,7 @@ from __future__ import annotations
 import ctypes
 import queue
 import re
+import socket
 import sys
 import threading
 import time
@@ -66,7 +67,7 @@ core = _load_backend()
 
 
 APP_TITLE = "Zapret Lite"
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.7.1"
 WINWS_NAME = "winws2"
 GITHUB_URL = "https://github.com/nlv-collab/Zapret-Lite"
 
@@ -169,6 +170,7 @@ class Strategy:
     ms: int | None
     tested: str
     sid: str = ""
+    ping_ms: int | None = None
 
     def __post_init__(self) -> None:
         if not self.sid:
@@ -227,6 +229,37 @@ def normalize_domain(raw: str) -> str | None:
     except Exception:
         return None
     return host if HOST_RE.match(host) else None
+
+
+def tcp_ping(
+    host: str = "www.youtube.com",
+    port: int = 443,
+    timeout: float = 1.8,
+    attempts: int = 3,
+) -> int | None:
+    """TCP-пинг: лучшее время установки TCP-соединения до host:port, в миллисекундах."""
+    try:
+        ip = socket.gethostbyname(host)
+    except OSError:
+        ip = host
+    results: list[float] = []
+    for _ in range(max(1, attempts)):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        t0 = time.perf_counter()
+        try:
+            sock.connect((ip, port))
+            results.append((time.perf_counter() - t0) * 1000.0)
+        except OSError:
+            pass
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    if not results:
+        return None
+    return max(1, int(round(min(results))))
 
 
 class Tooltip:
@@ -763,11 +796,9 @@ class ZapretApp(ctk.CTk):
         theme_tip = "Светлая тема" if self.theme == "dark" else "Тёмная тема"
         self.header_buttons: dict[str, ctk.CTkButton] = {
             "theme": icon_button(theme_text, self.toggle_theme, theme_tip),
-            "tray": icon_button("⇩", self.hide_to_tray, "Свернуть в трей"),
-            "minimize": icon_button("—", self.minimize_window, "Свернуть"),
+            "minimize": icon_button("-", self.minimize_window, "Свернуть"),
             "close": icon_button("✕", self.quit_app, "Закрыть", danger=True),
         }
-        self.header_buttons["minimize"].configure(font=self._fonts["small"])
 
     def _build_tabs(self) -> None:
         p = self.pal
@@ -1022,9 +1053,19 @@ class ZapretApp(ctk.CTk):
         if running_here:
             name.configure(text=f"{s.name}  ·  запущена")
         if s.ok:
-            badge_text = f"{(s.ms or 0) / 1000:.1f} с"
+            if s.ping_ms is not None:
+                badge_text = f"{s.ping_ms} мс"
+                tip_text = (
+                    f"Проверена: {s.tested or '—'} · TCP-пинг: {s.ping_ms} мс "
+                    f"· проверка: {(s.ms or 0) / 1000:.1f} с"
+                )
+            else:
+                badge_text = f"{(s.ms or 0) / 1000:.1f} с"
+                tip_text = (
+                    f"Проверена: {s.tested or '—'} · {(s.ms or 0) / 1000:.1f} с "
+                    "(пинг появится после нового автоподбора)"
+                )
             badge_fg, badge_color = p["green_bg"], p["green"]
-            tip_text = f"Проверена: {s.tested or '—'} · {(s.ms or 0) / 1000:.1f} с"
         elif s.tested:
             badge_text = "Ошибка"
             badge_fg, badge_color = p["red_bg"], p["red"]
@@ -1094,13 +1135,16 @@ class ZapretApp(ctk.CTk):
             self._refresh_status_ui()
             self._begin_start()
     def _on_main_click(self) -> None:
+        """Главная кнопка: «⚡ Автоподбор» (проверить и выбрать) / «■ Остановить» / «Отмена»."""
         if self.busy:
+            if self.busy_name == "auto":
+                self._on_auto_click()  # отмена автоподбора
             return
         self.hide_tooltip()
         if self._engine_running():
             self._begin_stop()
         else:
-            self._begin_start()
+            self._on_auto_click()
     def _on_auto_click(self) -> None:
         self.hide_tooltip()
         if self.busy:
@@ -1147,38 +1191,51 @@ class ZapretApp(ctk.CTk):
                 )
             except Exception:
                 pass
-        if self.busy:
+
+        def show_auto_button(visible: bool) -> None:
+            try:
+                if visible:
+                    self.auto_btn.pack(anchor="e", pady=(6, 0))
+                else:
+                    self.auto_btn.pack_forget()
+            except Exception:
+                pass
+
+        if self.busy and self.busy_name == "auto":
+            self.dot_label.configure(text_color=p["accent"])
+            self.status_label.configure(text=self.busy_status or "Подбор стратегии…", text_color=p["text"])
+            cancelling = self._cancel.is_set()
+            self.main_btn.configure(
+                text="Отмена…" if cancelling else "Отмена",
+                state="disabled" if cancelling else "normal",
+                fg_color=p["accent"], hover_color=p["accent_hover"],
+                text_color=p["accent_text"], text_color_disabled=p["faint"],
+            )
+            show_auto_button(False)
+        elif self.busy:
             self.dot_label.configure(text_color=p["accent"])
             self.status_label.configure(text=self.busy_status or "Подождите…", text_color=p["text"])
-            self.main_btn.configure(
-                state="disabled", text="▶ Запустить", fg_color=p["accent"],
-                hover_color=p["accent_hover"], text_color=p["accent_text"],
-                text_color_disabled=p["faint"],
-            )
-            if self.busy_name == "auto":
-                cancelling = self._cancel.is_set()
-                self.auto_btn.configure(
-                    text="Отмена…" if cancelling else "Отмена",
-                    state="normal" if not cancelling else "disabled",
-                    fg_color=p["button2"], hover_color=p["button2_hover"], text_color=p["text"],
+            if self.running:
+                self.main_btn.configure(
+                    state="disabled", text="■ Остановить", fg_color=p["red_btn"],
+                    hover_color=p["red_btn_hover"], text_color="#FFFFFF",
                     text_color_disabled=p["faint"],
                 )
             else:
-                self.auto_btn.configure(
-                    text="⚡ Автоподбор", state="disabled", fg_color="transparent",
-                    hover_color=p["hover"], text_color=p["muted"], text_color_disabled=p["faint"],
+                self.main_btn.configure(
+                    state="disabled", text="⚡ Автоподбор", fg_color=p["accent"],
+                    hover_color=p["accent_hover"], text_color=p["accent_text"],
+                    text_color_disabled=p["faint"],
                 )
+            show_auto_button(False)
         elif self.crashed and not self.running:
             self.dot_label.configure(text_color=p["red"])
             self.status_label.configure(text="Обход остановился", text_color=p["text"])
             self.main_btn.configure(
-                state="normal", text="▶ Запустить", fg_color=p["accent"],
+                state="normal", text="⚡ Автоподбор", fg_color=p["accent"],
                 hover_color=p["accent_hover"], text_color=p["accent_text"],
             )
-            self.auto_btn.configure(
-                text="⚡ Автоподбор", state="normal", fg_color="transparent",
-                hover_color=p["hover"], text_color=p["muted"],
-            )
+            show_auto_button(False)
         elif self.running:
             self.dot_label.configure(text_color=p["green"])
             self.status_label.configure(text="Работает", text_color=p["text"])
@@ -1190,17 +1247,15 @@ class ZapretApp(ctk.CTk):
                 text="⚡ Автоподбор", state="normal", fg_color="transparent",
                 hover_color=p["hover"], text_color=p["muted"],
             )
+            show_auto_button(True)
         else:
             self.dot_label.configure(text_color=p["grey"])
             self.status_label.configure(text="Остановлено", text_color=p["text"])
             self.main_btn.configure(
-                state="normal", text="▶ Запустить", fg_color=p["accent"],
+                state="normal", text="⚡ Автоподбор", fg_color=p["accent"],
                 hover_color=p["accent_hover"], text_color=p["accent_text"],
             )
-            self.auto_btn.configure(
-                text="⚡ Автоподбор", state="normal", fg_color="transparent",
-                hover_color=p["hover"], text_color=p["muted"],
-            )
+            show_auto_button(False)
     def _on_discord_switch(self) -> None:
         if self.busy:
             self._refresh_status_ui()
@@ -1601,10 +1656,32 @@ class ZapretApp(ctk.CTk):
         if self._minimized:
             return
         self._minimized = True
-        self.overrideredirect(False)
-        self.iconify()
-        self.bind("<Map>", self._on_map_restore, add="+")
+        try:
+            self.overrideredirect(False)
+            self.update_idletasks()
+            self.iconify()
+        except Exception:
+            self._minimized = False
+            return
+        self.after(250, self._watch_minimize_state)
 
+    def _watch_minimize_state(self) -> None:
+        """Ждёт восстановления окна из панели задач и только потом возвращает безрамочный вид."""
+        if not self._minimized:
+            return
+        try:
+            state = self.state()
+        except Exception:
+            state = "normal"
+        if state == "iconic":
+            self.after(150, self._watch_minimize_state)
+            return
+        if state == "withdrawn":
+            # Окно убрано (например, в трей) — не трогаем его.
+            self.after(150, self._watch_minimize_state)
+            return
+        self._minimized = False
+        self.after(20, self._restore_frameless)
     def _on_map_restore(self, event=None) -> None:
         if event is not None and getattr(event, "widget", None) is not self:
             return
@@ -1625,7 +1702,6 @@ class ZapretApp(ctk.CTk):
             self._apply_window_shape()
         except Exception:
             pass
-
     # ---------------------------------------------------------------- трей
 
     def _tray_image(self):
@@ -1661,7 +1737,7 @@ class ZapretApp(ctk.CTk):
                     default=True,
                 ),
                 pystray.MenuItem(
-                    lambda _item: "Остановить обход" if self._engine_running() else "Запустить обход",
+                    lambda _item: "Остановить обход" if self._engine_running() else "Подобрать и запустить",
                     lambda _icon, _item: self._tray_queue.put("toggle"),
                 ),
                 pystray.Menu.SEPARATOR,
@@ -1674,7 +1750,6 @@ class ZapretApp(ctk.CTk):
         except Exception as exc:  # noqa: BLE001
             self.tray_icon = None
             self._log(f"Трей недоступен: {exc}")
-
     def hide_to_tray(self) -> None:
         self.hide_tooltip()
         self._close_popup()
@@ -1733,15 +1808,17 @@ class ZapretApp(ctk.CTk):
                 pass
     def _restore_from_tray(self) -> None:
         self._hidden_in_tray = False
+        self._minimized = False
         try:
+            self.overrideredirect(True)
             self.deiconify()
             self.state("normal")
             self.lift()
             self.focus_force()
             self._apply_window_shape()
+            self._refresh_status_ui()
         except Exception:
             pass
-
     def quit_app(self, force: bool = False) -> None:
         if self._quitting:
             return
@@ -1785,13 +1862,20 @@ class ZapretApp(ctk.CTk):
         result: list[Strategy] = []
         for fn in names:
             rec = status.get(fn) if isinstance(status, dict) else None
+            ping = None
             if isinstance(rec, dict):
                 ok = bool(rec.get("ok"))
                 ms = rec.get("ms")
                 tested = str(rec.get("tested") or "")
+                raw_ping = rec.get("ping_ms")
+                if raw_ping is not None:
+                    try:
+                        ping = int(raw_ping)
+                    except (TypeError, ValueError):
+                        ping = None
             else:
                 ok, ms, tested = False, None, ""
-            result.append(Strategy(core.short_display_name(fn), ok, ms, tested, sid=fn))
+            result.append(Strategy(core.short_display_name(fn), ok, ms, tested, sid=fn, ping_ms=ping))
         return result
 
     def _make_engine(self) -> None:
@@ -2066,10 +2150,14 @@ class ZapretApp(ctk.CTk):
                 s.ok = bool(rec.get("ok"))
                 s.ms = rec.get("ms")
                 s.tested = str(rec.get("tested") or "")
+                ping = rec.get("ping_ms")
+                s.ping_ms = int(ping) if ping is not None else None
                 break
         short = core.short_display_name(fn)
         if rec.get("ok"):
-            self._log(f"{prefix}: {short} — работает ({(rec.get('ms') or 0) / 1000:.1f} с).")
+            ping = rec.get("ping_ms")
+            detail = f"{(rec.get('ms') or 0) / 1000:.1f} с" + (f", пинг {ping} мс" if ping is not None else "")
+            self._log(f"{prefix}: {short} — работает ({detail}).")
         else:
             self._log(f"{prefix}: {short} — не работает.")
         self._refresh_strategies()
@@ -2110,6 +2198,7 @@ class ZapretApp(ctk.CTk):
                 self._events.put(lambda i=i, fn=fn: self._update_auto_progress(prefix, i, total, fn))
                 ok = False
                 ms = None
+                ping_ms = None
                 try:
                     engine.start(fn, discord, boost)
                     time.sleep(1.4)
@@ -2119,15 +2208,19 @@ class ZapretApp(ctk.CTk):
                         return None
                     t0 = time.perf_counter()
                     ok = bool(core.youtube_ok(3.2))
+                    if cancel.is_set():
+                        return None
                     ms = int((time.perf_counter() - t0) * 1000) if ok else None
+                    if ok:
+                        ping_ms = tcp_ping()
                 except Exception:  # noqa: BLE001
-                    ok, ms = False, None
+                    ok, ms, ping_ms = False, None, None
                 finally:
                     try:
                         engine.stop()
                     except Exception:
                         pass
-                rec = {"ok": bool(ok), "tested": time.strftime("%H:%M"), "ms": ms}
+                rec = {"ok": bool(ok), "tested": time.strftime("%H:%M"), "ms": ms, "ping_ms": ping_ms}
                 self._events.put(lambda fn=fn, rec=rec: self._on_strategy_tested(prefix, fn, rec))
                 if cancel.is_set():
                     return None
@@ -2381,8 +2474,7 @@ class ZapretApp(ctk.CTk):
         if self._engine_running():
             self._begin_stop()
         else:
-            self._begin_start()
-
+            self._on_auto_click()
     def _quit_now(self) -> None:
         """Останавливает обход, сохраняет настройки, убирает трей и закрывает окно."""
         if self._quitting:
