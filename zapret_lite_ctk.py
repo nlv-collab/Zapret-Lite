@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Zapret Lite 1.7.0 — современный минималистичный интерфейс в стиле Windows 11 (CustomTkinter).
+"""Zapret Lite 1.7.2 — современный минималистичный интерфейс в стиле Windows 11 (CustomTkinter).
 
 Рабочая версия: интерфейс связан с реальным движком zapret 2.0.0 (winws2).
   * безрамочное окно со скруглёнными углами, перетаскивание за шапку;
@@ -18,6 +18,7 @@ import ctypes
 import queue
 import re
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -67,7 +68,7 @@ core = _load_backend()
 
 
 APP_TITLE = "Zapret Lite"
-APP_VERSION = "1.7.1"
+APP_VERSION = "1.7.2"
 WINWS_NAME = "winws2"
 GITHUB_URL = "https://github.com/nlv-collab/Zapret-Lite"
 
@@ -260,6 +261,92 @@ def tcp_ping(
     if not results:
         return None
     return max(1, int(round(min(results))))
+
+# ---------------------------------------------------------------- автозапуск
+
+AUTOSTART_TASK = "Zapret Lite"
+
+
+def _autostart_target() -> tuple[Path, list[str]]:
+    """Путь к программе и аргументы для запуска при входе в Windows."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve(), ["--autostart"]
+    exe = Path(sys.executable).resolve()
+    pyw = exe.with_name("pythonw.exe")
+    if pyw.is_file():
+        exe = pyw
+    return exe, [str(Path(__file__).resolve()), "--autostart"]
+
+
+def autostart_command() -> str:
+    exe, args = _autostart_target()
+    return " ".join(f'"{part}"' for part in [str(exe), *args])
+
+
+def _decode_console(data: bytes) -> str:
+    for enc in ("utf-8", "utf-16", "oem", "mbcs"):
+        try:
+            text = data.decode(enc)
+        except Exception:
+            continue
+        if "<Task" in text or "--autostart" in text or not text.strip():
+            return text
+    return data.decode("utf-8", errors="replace")
+
+
+def _schtasks(*args: str, timeout: float = 20.0):
+    flags = 0x08000000 if sys.platform == "win32" else 0
+    return subprocess.run(
+        ["schtasks", *args], capture_output=True, timeout=timeout,
+        creationflags=flags, check=False,
+    )
+
+
+def autostart_enabled() -> bool:
+    """Включён ли автозапуск (задача планировщика «Zapret Lite»)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        return _schtasks("/Query", "/TN", AUTOSTART_TASK).returncode == 0
+    except Exception:
+        return False
+
+
+def autostart_is_current() -> bool:
+    """Указывает ли задача на этот exe и аргумент --autostart."""
+    if sys.platform != "win32":
+        return False
+    try:
+        res = _schtasks("/Query", "/TN", AUTOSTART_TASK, "/XML")
+        if res.returncode != 0:
+            return False
+        xml = _decode_console(res.stdout)
+    except Exception:
+        return False
+    exe, args = _autostart_target()
+    return str(exe) in xml and all(arg in xml for arg in args)
+
+
+def set_autostart(enabled: bool) -> tuple[bool, str]:
+    """Включает/выключает автозапуск при входе в Windows (без UAC при старте)."""
+    if sys.platform != "win32":
+        return False, "автозапуск поддерживается только в Windows"
+    try:
+        if enabled:
+            res = _schtasks(
+                "/Create", "/TN", AUTOSTART_TASK, "/TR", autostart_command(),
+                "/SC", "ONLOGON", "/RL", "HIGHEST", "/F",
+            )
+            ok = res.returncode == 0 and autostart_enabled()
+        else:
+            res = _schtasks("/Delete", "/TN", AUTOSTART_TASK, "/F")
+            ok = not autostart_enabled()
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)
+    if ok:
+        return True, ""
+    detail = _decode_console(res.stderr or res.stdout).strip()
+    return False, detail or f"код {res.returncode}"
 
 
 class Tooltip:
@@ -462,6 +549,8 @@ class ZapretApp(ctk.CTk):
         self._quitting = False
         self._pending_quit = False
         self._hidden_in_tray = False
+        self._autostart_mode = "--autostart" in sys.argv
+        self.autostart_on = False
         self.tray_icon = None
         self._tray_hint_shown = False
         self._tray_queue: queue.Queue[str] = queue.Queue()
@@ -482,6 +571,11 @@ class ZapretApp(ctk.CTk):
         self._load_state()
         self._build_ui()
         self._init_tray()
+        if self._autostart_mode and TRAY_AVAILABLE and self.tray_icon is not None:
+            self._hidden_in_tray = True
+            self.withdraw()
+            self._log("Автозапуск: окно скрыто в трей.")
+            self.after(900, self._autostart_run)
         self.protocol("WM_DELETE_WINDOW", self.quit_app)
         self.bind("<Escape>", lambda _e: self._close_popup(), add="+")
         self.bind_all("<Button-1>", self._global_click, add="+")
@@ -493,6 +587,12 @@ class ZapretApp(ctk.CTk):
 
     def _load_state(self) -> None:
         """Загружает реальные настройки, стратегии и статусы из backend."""
+        try:
+            if autostart_enabled() and not autostart_is_current():
+                set_autostart(True)
+        except Exception:
+            pass
+        self.autostart_on = autostart_enabled()
         root = self.cfg.get("root") or ""
         self.root_path: Path | None = Path(root) if root and core.is_zapret_root(Path(root)) else None
         tdir = self.cfg.get("strategies_dir") or ""
@@ -796,7 +896,7 @@ class ZapretApp(ctk.CTk):
         theme_tip = "Светлая тема" if self.theme == "dark" else "Тёмная тема"
         self.header_buttons: dict[str, ctk.CTkButton] = {
             "theme": icon_button(theme_text, self.toggle_theme, theme_tip),
-            "minimize": icon_button("-", self.minimize_window, "Свернуть"),
+            "minimize": icon_button("-", self.hide_to_tray, "Скрыть в трей"),
             "close": icon_button("✕", self.quit_app, "Закрыть", danger=True),
         }
 
@@ -861,7 +961,7 @@ class ZapretApp(ctk.CTk):
         p = self.pal
         page = ctk.CTkFrame(self.content, fg_color="transparent", corner_radius=0)
         page.grid_columnconfigure(0, weight=1)
-        page.grid_rowconfigure(2, weight=1)
+        page.grid_rowconfigure(3, weight=1)
 
         # 1. Карточка статуса
         status_card = ctk.CTkFrame(page, corner_radius=CARD_RADIUS, fg_color=p["card"], border_width=0)
@@ -939,9 +1039,31 @@ class ZapretApp(ctk.CTk):
         )
         self.discord_switch.grid(row=0, column=1, sticky="e", padx=(8, 16), pady=(12, 12))
 
-        # 3. Блок стратегий
+        # 3. Карточка автозапуска
+        acard = ctk.CTkFrame(page, corner_radius=CARD_RADIUS, fg_color=p["card"], border_width=0)
+        acard.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        acard.grid_columnconfigure(0, weight=1)
+        self.autostart_card = acard
+        aleft = ctk.CTkFrame(acard, fg_color="transparent", corner_radius=0)
+        aleft.grid(row=0, column=0, sticky="w", padx=(16, 8), pady=(8, 8))
+        ctk.CTkLabel(
+            aleft, text="Автозапуск с Windows", font=self._fonts["body_bold"],
+            text_color=p["text"], anchor="w",
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            aleft, text="При входе в систему — сразу в трее и с автоподбором",
+            font=self._fonts["tiny"], text_color=p["muted"], anchor="w",
+        ).pack(anchor="w", pady=(1, 0))
+        self.autostart_switch = ToggleSwitch(
+            acard, self, width=38, height=22, value=bool(getattr(self, "autostart_on", False)),
+            command=self._on_autostart_switch,
+        )
+        self.autostart_switch.grid(row=0, column=1, sticky="e", padx=(8, 16), pady=(8, 8))
+        Tooltip(self, self.autostart_switch, "Запускать Zapret Lite при входе в Windows (в трее, с автоподбором)")
+
+        # 4. Блок стратегий
         scard = ctk.CTkFrame(page, corner_radius=CARD_RADIUS, fg_color=p["card"], border_width=0)
-        scard.grid(row=2, column=0, sticky="nsew")
+        scard.grid(row=3, column=0, sticky="nsew")
         scard.grid_columnconfigure(0, weight=1)
         scard.grid_rowconfigure(1, weight=1)
         self.strategies_card = scard
@@ -1289,6 +1411,29 @@ class ZapretApp(ctk.CTk):
             self.discord_sub.configure(
                 text="Сейчас трафик идёт в обход Zapret (через GearUP)", text_color=p["muted"]
             )
+    def _on_autostart_switch(self) -> None:
+        want = bool(self.autostart_switch.get())
+        _ok, err = set_autostart(want)
+        self.autostart_on = autostart_enabled()
+        if self.autostart_on != want:
+            self.autostart_on = not want
+            try:
+                self.autostart_switch.set(self.autostart_on, animate=False)
+            except Exception:
+                pass
+            action = "включить" if want else "выключить"
+            msg = f"Не удалось {action} автозапуск: {err or 'неизвестная ошибка'}"
+            self._log(msg + ".")
+            self._show_warning(msg + ".")
+            return
+        if want:
+            self._log(
+                "Автозапуск с Windows включён: при входе в систему Zapret Lite "
+                "запустится в трее и выполнит автоподбор."
+            )
+        else:
+            self._log("Автозапуск с Windows выключен.")
+
     def _on_filter_switch(self) -> None:
         self.only_working = bool(self.filter_switch.get())
         self._refresh_strategies()
@@ -1781,7 +1926,7 @@ class ZapretApp(ctk.CTk):
                 if cmd == "show":
                     self._restore_from_tray()
                 elif cmd == "toggle":
-                    self._restore_from_tray()
+                    # Управляем обходом из трея, не открывая окно.
                     self._tray_toggle_bypass()
                 elif cmd == "quit":
                     self.quit_app(force=True)
@@ -1968,6 +2113,14 @@ class ZapretApp(ctk.CTk):
             running = False
         if not running:
             return True
+        if self._autostart_mode:
+            try:
+                core.stop_official_manager()
+                self._log("Официальный Zapret Manager закрыт (автозапуск).")
+                return True
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"Не удалось закрыть официальный Zapret Manager: {exc}")
+                return False
         try:
             ok = messagebox.askyesno(
                 APP_TITLE,
@@ -1988,13 +2141,32 @@ class ZapretApp(ctk.CTk):
             return False
         return True
 
+    def _autostart_run(self) -> None:
+        if self._quitting:
+            return
+        if self.busy:
+            self.after(500, self._autostart_run)
+            return
+        if self._engine_running():
+            self._refresh_status_ui()
+            return
+        self._log("Автозапуск: запускаю автоподбор…")
+        self._on_auto_click()
+
     def _startup_checks(self) -> None:
         if self._quitting:
             return
         try:
             if core.official_manager_running():
-                self._log("Обнаружен официальный Zapret Manager — он может конфликтовать с Zapret Lite.")
-                self._official_prompt()
+                if self._autostart_mode:
+                    self._log("Официальный Zapret Manager запущен — закрываю для автозапуска.")
+                    try:
+                        core.stop_official_manager()
+                    except Exception:
+                        pass
+                else:
+                    self._log("Обнаружен официальный Zapret Manager — он может конфликтовать с Zapret Lite.")
+                    self._official_prompt()
         except Exception:
             pass
         self._last_running = self._engine_running()
@@ -2053,6 +2225,8 @@ class ZapretApp(ctk.CTk):
             self._task_error(core.EngineError("winws2 завершился сразу после запуска"), "Не удалось запустить обход")
             return
         self._log(f"Обход запущен: {name} · Discord: {'вкл' if self.discord_on else 'выкл'}.")
+        if self._hidden_in_tray:
+            self._notify(f"Обход запущен: {name}")
         self._refresh_strategies()
         self._refresh_status_ui()
 
@@ -2245,7 +2419,7 @@ class ZapretApp(ctk.CTk):
             self._last_running = False
             self._log("Автовосстановление отменено." if recovery else "Автоподбор отменён.")
             if recovery:
-                self._notify("Автовосстановление отменено. Откройте Zapret Lite и нажмите «Запустить».")
+                self._notify("Автовосстановление отменено. Откройте Zapret Lite и нажмите «⚡ Автоподбор».")
             self._refresh_status_ui()
             return
         if not result:
@@ -2254,7 +2428,7 @@ class ZapretApp(ctk.CTk):
                 self.running = False
                 self._last_running = False
                 self._log("Автовосстановление не удалось: рабочая стратегия не найдена.")
-                self._notify("Не удалось восстановить обход. Откройте Zapret Lite и нажмите «Запустить».")
+                self._notify("Не удалось восстановить обход. Откройте Zapret Lite и нажмите «⚡ Автоподбор».")
                 self._refresh_status_ui()
             else:
                 self.crashed = False
@@ -2262,10 +2436,16 @@ class ZapretApp(ctk.CTk):
                 self._last_running = False
                 self._log("Автоподбор: рабочая стратегия не найдена.")
                 self._refresh_status_ui()
-                self._show_warning(
-                    "Не удалось найти рабочую стратегию.\n"
-                    "Проверьте интернет и попробуйте ещё раз."
-                )
+                if self._hidden_in_tray:
+                    self._notify(
+                        "Автоподбор: рабочая стратегия не найдена. "
+                        "Откройте Zapret Lite и нажмите «⚡ Автоподбор»."
+                    )
+                else:
+                    self._show_warning(
+                        "Не удалось найти рабочую стратегию.\n"
+                        "Проверьте интернет и попробуйте ещё раз."
+                    )
             return
         self.cfg["strategy"] = result
         self.cfg["last_good"] = result
@@ -2298,13 +2478,16 @@ class ZapretApp(ctk.CTk):
         if recovery:
             self.crashed = True
             self._log(f"Автовосстановление не удалось: {exc}")
-            self._notify("Не удалось восстановить обход. Откройте Zapret Lite и нажмите «Запустить».")
+            self._notify("Не удалось восстановить обход. Откройте Zapret Lite и нажмите «⚡ Автоподбор».")
             self._refresh_status_ui()
         else:
             self.crashed = False
             self._log(f"Автоподбор не удался: {exc}")
             self._refresh_status_ui()
-            self._show_error("Автоподбор не удался", str(exc))
+            if self._hidden_in_tray:
+                self._notify(f"Автоподбор не удался: {exc}")
+            else:
+                self._show_error("Автоподбор не удался", str(exc))
 
     # ---------------------------------------------- падение winws2 и восстановление
 
@@ -2351,7 +2534,7 @@ class ZapretApp(ctk.CTk):
                             self._start_auto_select(recovery=True)
                         else:
                             self._log("Автовосстановление: слишком частые остановки — нужно выбрать стратегию вручную.")
-                            self._notify("Обход остановился. Откройте Zapret Lite и нажмите «Запустить».")
+                            self._notify("Обход остановился. Откройте Zapret Lite и нажмите «⚡ Автоподбор».")
                     elif now != self._last_running:
                         self._last_running = now
                         self.running = now

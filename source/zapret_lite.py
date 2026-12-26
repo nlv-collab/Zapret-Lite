@@ -567,11 +567,15 @@ def load_config(root_hint: str | None = None) -> dict:
             if key not in names or not isinstance(rec, dict):
                 continue
             ms = rec.get("ms")
-            clean_status[key] = {
+            clean_rec = {
                 "ok": bool(rec.get("ok")),
                 "tested": str(rec.get("tested") or "—"),
-                "ms": int(ms) if isinstance(ms, (int, float)) else None,
+                "ms": int(ms) if isinstance(ms, (int, float)) and not isinstance(ms, bool) else None,
             }
+            ping = rec.get("ping_ms")
+            if isinstance(ping, (int, float)) and not isinstance(ping, bool):
+                clean_rec["ping_ms"] = int(ping)
+            clean_status[key] = clean_rec
     if needs_migration:
         # ALT11 не проходит рукопожатие с builds.braydendwyer.com; выбираем
         # проверенную FAKE TLS AUTO ALT (работают и YouTube, и Better Builds).
