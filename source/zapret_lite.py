@@ -31,7 +31,7 @@ from ctypes import wintypes
 from pathlib import Path
 
 APP_NAME = "Zapret Lite"
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.3.0"
 DEFAULT_ROOT_NAME = "zapret-discord-youtube-2.0.0"
 BUNDLED_ZAPRET_NAME = "zapret_base"
 BUNDLED_ZAPRET_VERSION = "2.0.0-lite1"
@@ -475,6 +475,7 @@ def load_config(root_hint: str | None = None) -> dict:
         "discord_enabled": False,
         "last_good": "general (ALT11).bat",
         "exclusions": list(DEFAULT_EXCLUSIONS),
+        "boost_domains": [],
         "strategy_status": {},
         "strategies_source": "auto",
         "strategies_dir": "",
@@ -510,6 +511,16 @@ def load_config(root_hint: str | None = None) -> dict:
         if h and h not in clean_excl:
             clean_excl.append(h)
     cfg["exclusions"] = clean_excl
+
+    raw_boost = cfg.get("boost_domains", [])
+    if not isinstance(raw_boost, list):
+        raw_boost = []
+    clean_boost: list[str] = []
+    for item in raw_boost:
+        h = normalize_exclusion(str(item))
+        if h and h not in clean_boost and h not in clean_excl:
+            clean_boost.append(h)
+    cfg["boost_domains"] = clean_boost
 
     # Папка стратегий: auto (искать рядом с zapret), folder (выбрана вручную)
     # или embedded (встроенные 24 стратегии).
@@ -752,14 +763,21 @@ def _dedupe(items: list[str]) -> list[str]:
     return out
 
 
-def write_runtime_lists(root: Path, discord_enabled: bool, exclusions: list[str] | None = None) -> dict[str, Path]:
+def write_runtime_lists(
+    root: Path,
+    discord_enabled: bool,
+    exclusions: list[str] | None = None,
+    boost_domains: list[str] | None = None,
+) -> dict[str, Path]:
     app_data_dirs()
     exclusions = list(exclusions or [])
+    boost_domains = list(boost_domains or [])
     general = list(TECH_DOMAINS)
     general += ["googlevideo.com"]
     general += INSTAGRAM_DOMAINS
     general += TWITCH_DOMAINS
     general += DEADLOCK_DOMAINS
+    general += boost_domains
     if discord_enabled:
         general += DISCORD_DOMAINS
     general = _dedupe(general)
@@ -827,8 +845,9 @@ def build_runtime_args(
     discord_enabled: bool,
     exclusions: list[str] | None = None,
     templates_dir: Path | None = None,
+    boost_domains: list[str] | None = None,
 ) -> list[str]:
-    files = write_runtime_lists(root, discord_enabled, exclusions)
+    files = write_runtime_lists(root, discord_enabled, exclusions, boost_domains)
     exe = root / "bin" / "winws2.exe"
     if not exe.is_file():
         raise EngineError(f"Не найден {exe}")
@@ -972,7 +991,26 @@ def build_runtime_args(
 # ---------------------------------------------------------------------------
 
 
-def http_ok(url: str, timeout: float = 5.0) -> bool:
+def _short_net_error(exc: BaseException) -> str:
+    reason = getattr(exc, "reason", None) or exc
+    text = str(reason) or reason.__class__.__name__
+    name = reason.__class__.__name__.lower()
+    low = text.lower()
+    if isinstance(reason, TimeoutError) or "timed out" in low or "timeout" in low:
+        return "таймаут"
+    if "incompleteread" in name or "incompleteread" in low:
+        return "соединение оборвалось (файл недокачан)"
+    if "ssl" in name or "certificate" in low or "ssl" in low:
+        return "ошибка TLS/SSL"
+    if "getaddrinfo" in low or "name or service" in low:
+        return "DNS не отвечает"
+    if "refused" in low or "forcibly closed" in low or "reset" in low or "10054" in low:
+        return "соединение сброшено"
+    return text[:80]
+
+
+def http_get(url: str, timeout: float = 6.0, max_bytes: int = 65536) -> dict:
+    """GET-запрос без прокси. Возвращает статус, байты, тело и время ответа."""
     req = urllib.request.Request(
         url,
         headers={
@@ -984,22 +1022,47 @@ def http_ok(url: str, timeout: float = 5.0) -> bool:
         urllib.request.ProxyHandler({}),
         urllib.request.HTTPSHandler(context=ssl.create_default_context()),
     )
+    t0 = time.monotonic()
     try:
         with opener.open(req, timeout=timeout) as resp:
-            code = getattr(resp, "status", 0)
-            try:
-                resp.read(64)
-            except Exception:
-                pass
-            return 200 <= int(code) < 400
+            code = int(getattr(resp, "status", 0))
+            body = resp.read(max_bytes + 1)
+            if len(body) > max_bytes:
+                body = body[:max_bytes]
+            return {
+                "ok": 200 <= code < 400,
+                "status": code,
+                "bytes": len(body),
+                "body": body,
+                "ms": int((time.monotonic() - t0) * 1000),
+                "error": "",
+            }
     except urllib.error.HTTPError as e:
         try:
             e.read(64)
         except Exception:
             pass
-        return 200 <= int(e.code) < 400
-    except Exception:
-        return False
+        return {
+            "ok": False,
+            "status": int(e.code),
+            "bytes": 0,
+            "body": b"",
+            "ms": int((time.monotonic() - t0) * 1000),
+            "error": f"HTTP {e.code}",
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "status": 0,
+            "bytes": 0,
+            "body": b"",
+            "ms": int((time.monotonic() - t0) * 1000),
+            "error": _short_net_error(exc),
+        }
+
+
+def http_ok(url: str, timeout: float = 5.0) -> bool:
+    return bool(http_get(url, timeout=timeout, max_bytes=64)["ok"])
 
 
 def base_internet_ok(timeout: float = 4.0) -> bool:
@@ -1019,6 +1082,96 @@ def youtube_ok(timeout: float = 4.0) -> bool:
     with ThreadPoolExecutor(max_workers=len(targets)) as pool:
         results = list(pool.map(lambda u: http_ok(u, timeout=timeout), targets))
     return all(results)
+
+
+def _format_http_detail(res: dict) -> str:
+    if res.get("ok"):
+        size = ""
+        if int(res.get("bytes") or 0) >= 1024:
+            size = f" · {res['bytes'] / 1024:.0f} КБ"
+        return f"HTTP {res.get('status', 0)}{size} · {res.get('ms', 0)} мс"
+    err = res.get("error") or "нет ответа"
+    return f"{err} · {res.get('ms', 0)} мс"
+
+
+def _deadlock_diagnostic(timeout: float) -> list[dict]:
+    """Проверяет сайт билдов Deadlock и загрузку его большого app.js."""
+    site = "https://builds.braydendwyer.com/"
+    page = http_get(site, timeout=timeout, max_bytes=400_000)
+    out = [{
+        "name": "Deadlock: сайт билдов",
+        "ok": bool(page["ok"]),
+        "detail": _format_http_detail(page),
+    }]
+    if not page["ok"]:
+        out.append({"name": "Deadlock: скрипт билдов", "ok": False, "detail": "сайт не открылся"})
+        return out
+    # Страница описывает файл так: var BUILD_GEM_APP = {"src":"app.<hash>.js", ..., "size":295040};
+    m = re.search(
+        rb'BUILD_GEM_APP\s*=\s*\{[^}]*["\']src["\']\s*:\s*["\']([^"\']+\.js[^"\']*)["\']',
+        page["body"],
+    )
+    if not m:
+        m = re.search(rb'<script[^>]+src="([^"]+\.js[^"]*)"', page["body"])
+    expected_size = 295_040
+    size_m = re.search(rb'BUILD_GEM_APP\s*=\s*\{[^}]*["\']size["\']\s*:\s*(\d+)', page["body"])
+    if size_m:
+        try:
+            expected_size = max(50_000, int(size_m.group(1)))
+        except ValueError:
+            pass
+    if m:
+        js_url = urllib.parse.urljoin(site, m.group(1).decode("utf-8", "ignore"))
+    else:
+        js_url = urllib.parse.urljoin(site, "app.js")
+    js = http_get(js_url, timeout=timeout, max_bytes=1_000_000)
+    # Полный app.js Better Builds — около 295 КБ. Если загрузилось ~24 КБ,
+    # значит соединение оборвалось и билды в Deadlock не откроются.
+    min_size = int(expected_size * 0.9)
+    if js["ok"] and js["bytes"] >= min_size:
+        js_ok = True
+        js_detail = _format_http_detail(js)
+    elif js["ok"]:
+        js_ok = False
+        js_detail = (
+            f"загружено {js['bytes'] / 1024:.0f} КБ из {expected_size / 1024:.0f} КБ — "
+            f"файл оборвался · {js['ms']} мс"
+        )
+    else:
+        js_ok = False
+        js_detail = _format_http_detail(js)
+    out.append({"name": "Deadlock: скрипт билдов", "ok": js_ok, "detail": js_detail})
+    return out
+
+
+def diagnose_network(discord_enabled: bool, timeout: float = 6.0) -> list[dict]:
+    """Разовая диагностика: интернет, YouTube, билды Deadlock и Discord (если включён)."""
+    jobs = [
+        ("base", "Базовый интернет (ya.ru)", "https://ya.ru"),
+        ("yt_site", "YouTube: сайт", "https://www.youtube.com/generate_204"),
+        ("yt_img", "YouTube: превью", "https://i.ytimg.com/generate_204"),
+        ("yt_video", "YouTube: видеосервер (googlevideo)", "https://redirector.googlevideo.com/generate_204"),
+    ]
+    if discord_enabled:
+        jobs += [
+            ("dc_api", "Discord: API", "https://discord.com/api/v10/gateway"),
+            ("dc_gw", "Discord: Gateway", "https://gateway.discord.gg"),
+        ]
+    results: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=len(jobs) + 1) as pool:
+        futures = {
+            pool.submit(http_get, url, timeout, 256): key for key, _name, url in jobs
+        }
+        deadlock_future = pool.submit(_deadlock_diagnostic, timeout)
+        for fut, key in futures.items():
+            results[key] = fut.result()
+        deadlock = deadlock_future.result()
+    out = [
+        {"name": name, "ok": bool(results[key]["ok"]), "detail": _format_http_detail(results[key])}
+        for key, name, _url in jobs
+    ]
+    out.extend(deadlock)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1136,7 +1289,13 @@ class WinwsEngine:
                 kill_external_winws()
             self._close_log()
 
-    def start(self, strategy_filename: str, discord_enabled: bool, exclusions: list[str] | None = None) -> None:
+    def start(
+        self,
+        strategy_filename: str,
+        discord_enabled: bool,
+        exclusions: list[str] | None = None,
+        boost_domains: list[str] | None = None,
+    ) -> None:
         with self._lock:
             if not self.exe.is_file():
                 raise EngineError(f"Не найден {self.exe}")
@@ -1146,7 +1305,12 @@ class WinwsEngine:
                 # Убираем осиротевший winws2 от предыдущего запуска/менеджера.
                 kill_external_winws()
             args = build_runtime_args(
-                strategy_filename, self.root, discord_enabled, exclusions, self.templates_dir
+                strategy_filename,
+                self.root,
+                discord_enabled,
+                exclusions,
+                self.templates_dir,
+                boost_domains,
             )
             app_data_dirs()
             stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -1188,6 +1352,13 @@ class WinwsEngine:
                 f"Запущено: {display_name(strategy_filename)} | Discord: "
                 + ("вкл" if discord_enabled else "выкл")
             )
+
+    def exit_code(self) -> int | None:
+        """Код завершения процесса (None, если процесс ещё работает или не запущен)."""
+        with self._lock:
+            if self.proc is None:
+                return None
+            return self.proc.poll()
 
     def unexpected_exit_details(self) -> str:
         tail = read_tail(self.log_path) if self.log_path else ""
@@ -1254,13 +1425,15 @@ def run_selftest() -> int:
         active_names = template_filenames(active_dir)
         report(len(active_names) > 0, f"active strategies: {active_dir} ({len(active_names)})")
         exclusions = list(cfg.get("exclusions") or [])
+        boost = list(cfg.get("boost_domains") or [])
+        report(isinstance(cfg.get("boost_domains"), list), "config: boost_domains list")
 
         def check_set(label: str, tdir: Path, set_names: list[str], require_discord_on: bool) -> None:
             for mode in (False, True):
                 bad = []
                 for fn in set_names:
                     try:
-                        args = build_runtime_args(fn, root, mode, exclusions, tdir)
+                        args = build_runtime_args(fn, root, mode, exclusions, tdir, boost)
                         joined = " ".join(args).lower().replace(str(root).lower(), "")
                         if "googlevideows" in joined or "wssize" in joined:
                             bad.append(f"{fn}: остался GooglevideoWS/wssize")
@@ -1291,7 +1464,7 @@ def run_selftest() -> int:
                     if fn not in names:
                         continue
                     try:
-                        args = build_runtime_args(fn, root, True, exclusions, active_dir)
+                        args = build_runtime_args(fn, root, True, exclusions, active_dir, boost)
                         joined = " ".join(args).lower().replace(str(root).lower(), "")
                         if "discord" not in joined:
                             bad.append(fn)
@@ -1304,14 +1477,17 @@ def run_selftest() -> int:
                 )
             # Проверяем содержимое для обоих режимов ещё раз.
             test_excl = _dedupe(exclusions + ["example-excluded.test"])
-            write_runtime_lists(root, False, test_excl)
+            test_boost = _dedupe(boost + ["example-boost.test"])
+            write_runtime_lists(root, False, test_excl, test_boost)
             gen_off = (RUNTIME_DIR / "list-active-general.txt").read_text(encoding="utf-8").lower()
             report("discord.com" not in gen_off and "stable.dl2.discordapp.net" not in gen_off,
                    "discord off: no Discord domains in active list")
+            report("example-boost.test" in gen_off,
+                   "custom boost domain present in list-active-general.txt")
             excl_text = (RUNTIME_DIR / "list-exclude-active.txt").read_text(encoding="utf-8").lower()
             report("example-excluded.test" in excl_text,
                    "custom exclusion present in list-exclude-active.txt")
-            write_runtime_lists(root, True, test_excl)
+            write_runtime_lists(root, True, test_excl, test_boost)
             gen_on = (RUNTIME_DIR / "list-active-general.txt").read_text(encoding="utf-8").lower()
             report("discord.com" in gen_on and "stable.dl2.discordapp.net" in gen_on,
                    "discord on: Discord domains present")
@@ -1321,15 +1497,15 @@ def run_selftest() -> int:
             report(all(d in gen_on for d in DEADLOCK_DOMAINS)
                    and "builds.braydendwyer.com" not in (cfg.get("exclusions") or []),
                    "deadlock domains boosted, legacy exclusion removed")
-            args_alt = build_runtime_args("general (ALT11).bat", root, False, test_excl, active_dir)
+            args_alt = build_runtime_args("general (ALT11).bat", root, False, test_excl, active_dir, boost)
             report(any(a.endswith("list-exclude-active.txt") for a in args_alt),
                    "runtime args reference generated exclude list")
-            # Нормализация ссылок/доменов для исключений.
+            # Нормализация ссылок/доменов для исключений и Boost.
             report(normalize_exclusion("https://builds.braydendwyer.com/some/path?x=1") == "builds.braydendwyer.com"
                    and normalize_exclusion("builds.braydendwyer.com") == "builds.braydendwyer.com",
-                   "exclusion URL normalization")
+                   "exclusion/boost URL normalization")
             # Оставляем исходный режим из конфига.
-            write_runtime_lists(root, bool(cfg.get("discord_enabled", False)), exclusions)
+            write_runtime_lists(root, bool(cfg.get("discord_enabled", False)), exclusions, boost)
         # Встроенный zapret: проверяем наличие и распаковку во временную папку.
         bundle_src = bundled_zapret_source()
         report(bundle_src is not None, f"bundled zapret source: {bundle_src}")
@@ -1346,7 +1522,7 @@ def run_selftest() -> int:
                 )
             finally:
                 shutil.rmtree(bundle_test_dest, ignore_errors=True)
-        args_alt = build_runtime_args("general (ALT11).bat", root, False, exclusions, active_dir) if root else []
+        args_alt = build_runtime_args("general (ALT11).bat", root, False, exclusions, active_dir, boost) if root else []
         lines.append("WF: " + " ".join(a for a in args_alt if a.startswith(("--wf-", "--name="))))
     except Exception as exc:
         ok_all = False
@@ -1411,6 +1587,7 @@ def run_gui() -> int:
             self.task: str | None = None
             self.cancel_event = threading.Event()
             self.last_running = False
+            self.crashed = False
             self.official_checked = False
             self.pending_kill_official = False
             self.engine: WinwsEngine | None = None
@@ -1455,8 +1632,8 @@ def run_gui() -> int:
 
         def _build_ui(self) -> None:
             self.tk.title(APP_NAME)
-            self.tk.geometry("720x940")
-            self.tk.minsize(680, 840)
+            self.tk.geometry("740x990")
+            self.tk.minsize(700, 900)
             self.tk.configure(bg=self.BG)
 
             style = ttk.Style(self.tk)
@@ -1525,6 +1702,8 @@ def run_gui() -> int:
             ttk.Label(st_text, textvariable=self.var_sub, style="CardMuted.TLabel").pack(anchor="w")
             self.btn_main = ttk.Button(c1, text="Запустить", style="Big.TButton", width=16, command=self.on_main)
             self.btn_main.grid(row=0, column=1, sticky="e", padx=(12, 0))
+            self.btn_diag = ttk.Button(c1, text="Диагностика", width=16, command=self.on_diagnostics)
+            self.btn_diag.grid(row=1, column=1, sticky="e", padx=(12, 0), pady=(6, 0))
 
             # Discord
             c2 = card(outer)
@@ -1558,7 +1737,7 @@ def run_gui() -> int:
                 tree_frame,
                 columns=("name", "status", "tested"),
                 show="headings",
-                height=6,
+                height=5,
                 selectmode="browse",
             )
             self.tree_strategies.heading("name", text="Стратегия", anchor="w")
@@ -1622,54 +1801,79 @@ def run_gui() -> int:
                 justify="left",
             ).grid(row=4, column=0, sticky="w", pady=(6, 0))
 
-            # Исключения (сайты, которые zapret не должен трогать)
+            # Исключения (zapret не трогает) и Boost (zapret обрабатывает)
             c4 = card(outer)
-            c4.columnconfigure(0, weight=1)
-            ttk.Label(
-                c4,
-                text="Исключения — не обрабатывать zapret",
-                style="Card.TLabel",
-                font=("Segoe UI Semibold", 10),
-            ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
-            self.var_excl = tk.StringVar()
-            self.ent_excl = ttk.Entry(c4, textvariable=self.var_excl)
-            self.ent_excl.grid(row=1, column=0, sticky="ew", padx=(0, 8))
-            self.ent_excl.bind("<Return>", lambda _e: self.on_add_exclusion())
-            self.btn_add_excl = ttk.Button(c4, text="Добавить", width=14, command=self.on_add_exclusion)
-            self.btn_add_excl.grid(row=1, column=1, sticky="e")
+            c4.columnconfigure(0, weight=1, uniform="domcol")
+            c4.columnconfigure(1, weight=1, uniform="domcol")
 
-            list_row = tk.Frame(c4, bg=self.CARD)
-            list_row.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-            list_row.columnconfigure(0, weight=1)
-            self.lst_excl = tk.Listbox(
-                list_row,
-                height=2,
-                selectmode=tk.BROWSE,
-                exportselection=False,
-                bg="#f8fafc",
-                fg=self.TEXT,
-                selectbackground="#cfe0f8",
-                selectforeground=self.TEXT,
-                relief="flat",
-                highlightthickness=1,
-                highlightbackground="#d9e1ec",
-                highlightcolor="#9bb8df",
-                font=("Consolas", 10),
-                activestyle="none",
+            def domain_column(col, title, add_cmd, del_cmd, hint):
+                f = ttk.Frame(c4, style="Card.TFrame")
+                f.grid(row=0, column=col, sticky="nsew", padx=(0, 8) if col == 0 else (8, 0))
+                f.columnconfigure(0, weight=1)
+                ttk.Label(
+                    f, text=title, style="Card.TLabel", font=("Segoe UI Semibold", 10)
+                ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+                var = tk.StringVar()
+                ent = ttk.Entry(f, textvariable=var)
+                ent.grid(row=1, column=0, sticky="ew", padx=(0, 6))
+                ent.bind("<Return>", lambda _e, cmd=add_cmd: cmd())
+                btn_add = ttk.Button(f, text="Добавить", width=9, command=add_cmd)
+                btn_add.grid(row=1, column=1, sticky="e")
+                row = tk.Frame(f, bg=self.CARD)
+                row.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+                row.columnconfigure(0, weight=1)
+                lst = tk.Listbox(
+                    row,
+                    height=3,
+                    selectmode=tk.BROWSE,
+                    exportselection=False,
+                    bg="#f8fafc",
+                    fg=self.TEXT,
+                    selectbackground="#cfe0f8",
+                    selectforeground=self.TEXT,
+                    relief="flat",
+                    highlightthickness=1,
+                    highlightbackground="#d9e1ec",
+                    highlightcolor="#9bb8df",
+                    font=("Consolas", 10),
+                    activestyle="none",
+                )
+                lst.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+                btn_del = ttk.Button(row, text="Удалить\nвыбранное", width=12, command=del_cmd)
+                btn_del.grid(row=0, column=1, sticky="n")
+                ttk.Label(
+                    f, text=hint, style="CardMuted.TLabel", justify="left", wraplength=295
+                ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
+                return var, ent, btn_add, lst, btn_del
+
+            (
+                self.var_excl,
+                self.ent_excl,
+                self.btn_add_excl,
+                self.lst_excl,
+                self.btn_del_excl,
+            ) = domain_column(
+                0,
+                "Исключения — не трогать",
+                self.on_add_exclusion,
+                self.on_remove_exclusion,
+                "Ссылка или домен — этот сайт пойдёт мимо zapret.",
             )
-            self.lst_excl.grid(row=0, column=0, sticky="ew", padx=(0, 8))
-            self.btn_del_excl = ttk.Button(
-                list_row, text="Удалить\nвыбранное", width=14, command=self.on_remove_exclusion
+            (
+                self.var_boost,
+                self.ent_boost,
+                self.btn_add_boost,
+                self.lst_boost,
+                self.btn_del_boost,
+            ) = domain_column(
+                1,
+                "Boost — обрабатывать zapret",
+                self.on_add_boost,
+                self.on_remove_boost,
+                "Ссылка или домен — сайт пойдёт через zapret. Домены Deadlock уже включены.",
             )
-            self.btn_del_excl.grid(row=0, column=1, sticky="n")
-            ttk.Label(
-                c4,
-                text="Вставьте ссылку или домен (например, https://example.com/)\n"
-                     "и нажмите «Добавить». Трафик этого сайта пойдёт мимо zapret.",
-                style="CardMuted.TLabel",
-                justify="left",
-            ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
             self._refresh_exclusions_list()
+            self._refresh_boost_list()
 
             # Журнал
             log_wrap = tk.Frame(outer, bg=self.CARD, highlightthickness=1, highlightbackground="#e1e7ef")
@@ -1681,7 +1885,7 @@ def run_gui() -> int:
             text_frame.pack(fill="both", expand=True, padx=12, pady=(0, 10))
             self.txt_log = tk.Text(
                 text_frame,
-                height=4,
+                height=3,
                 wrap="word",
                 bg="#f8fafc",
                 fg=self.TEXT,
@@ -1984,6 +2188,7 @@ def run_gui() -> int:
         def _set_controls(self, enabled: bool) -> None:
             state_btn = "normal" if enabled else "disabled"
             self.btn_main.configure(state=state_btn)
+            self.btn_diag.configure(state=state_btn)
             self.chk_discord.configure(state=state_btn)
             self.btn_check_all.configure(state=state_btn)
             self.btn_check_sel.configure(state=state_btn)
@@ -1994,6 +2199,10 @@ def run_gui() -> int:
             self.btn_add_excl.configure(state=state_btn)
             self.btn_del_excl.configure(state=state_btn)
             self.lst_excl.configure(state=state_btn)
+            self.ent_boost.configure(state=state_btn)
+            self.btn_add_boost.configure(state=state_btn)
+            self.btn_del_boost.configure(state=state_btn)
+            self.lst_boost.configure(state=state_btn)
             if self.task in self.TEST_TASKS:
                 self.btn_auto.configure(state="normal", text="Отмена")
             else:
@@ -2007,12 +2216,18 @@ def run_gui() -> int:
             running = bool(self.engine and self.engine.is_running())
             self.last_running = running
             if running:
+                self.crashed = False
                 self._set_dot(self.GREEN)
                 self.var_status.set("Работает")
                 st = self.cfg.get("strategy", "")
                 disc = "вкл" if self.var_discord.get() else "выкл (GearUP)"
                 self.var_sub.set(f"{display_name(st)} · Discord: {disc}")
                 self.btn_main.configure(text="Остановить")
+            elif self.crashed:
+                self._set_dot(self.RED)
+                self.var_status.set("Обход остановился")
+                self.var_sub.set("winws2 завершился неожиданно — нажмите «Перезапустить»")
+                self.btn_main.configure(text="Перезапустить")
             else:
                 self._set_dot(self.GREY)
                 self.var_status.set("Остановлено")
@@ -2112,6 +2327,7 @@ def run_gui() -> int:
             self.cfg["discord_enabled"] = bool(self.var_discord.get())
             strategy = self.cfg.get("strategy", "")
             save_config(self.cfg)
+            self.crashed = False
             self.cancel_event.clear()
             self._set_busy("start", "Запуск…", display_name(strategy), self.BLUE)
 
@@ -2123,12 +2339,14 @@ def run_gui() -> int:
                     strategy,
                     bool(self.cfg["discord_enabled"]),
                     list(self.cfg.get("exclusions") or []),
+                    list(self.cfg.get("boost_domains") or []),
                 )
                 return True
 
             self.submit(work, self._on_started, self._on_worker_error)
 
         def _on_started(self, _result) -> None:
+            self.crashed = False
             self._clear_busy()
 
         def _begin_stop(self) -> None:
@@ -2142,6 +2360,7 @@ def run_gui() -> int:
             self.submit(work, self._on_stopped, self._on_worker_error)
 
         def _on_stopped(self, _result) -> None:
+            self.crashed = False
             self._append_log("Обход остановлен.")
             self._clear_busy()
 
@@ -2153,6 +2372,56 @@ def run_gui() -> int:
             self.var_status.set("Ошибка")
             self._set_dot(self.RED)
             messagebox.showerror(APP_NAME, msg)
+
+        # ---------------- диагностика ----------------
+
+        def on_diagnostics(self) -> None:
+            if self.busy:
+                return
+            discord = bool(self.var_discord.get())
+            running = bool(self.engine is not None and self.engine.is_running())
+            self.cancel_event.clear()
+            self._set_busy("diagnostics", "Диагностика…", "Проверяю сайты и сервисы", self.BLUE)
+            self._append_log(
+                "Диагностика: проверяю сервисы"
+                + ("…" if running else " (обход выключен — проверка напрямую)…")
+            )
+
+            def work():
+                return diagnose_network(discord, 6.0)
+
+            self.submit(work, self._on_diagnostics_done, self._on_worker_error)
+
+        def _on_diagnostics_done(self, result) -> None:
+            items = list(result or [])
+            self._clear_busy()
+            failed = [it for it in items if not it.get("ok")]
+            if failed:
+                header = f"Диагностика: найдены проблемы ({len(failed)})."
+            else:
+                header = "Диагностика: всё работает."
+            self._append_log(header)
+            lines_out: list[str] = []
+            for it in items:
+                self._append_log(
+                    ("OK: " if it.get("ok") else "FAIL: ")
+                    + f"{it.get('name')} — {it.get('detail')}"
+                )
+                lines_out.append(
+                    ("✓ " if it.get("ok") else "✗ ")
+                    + f"{it.get('name')} — {it.get('detail')}"
+                )
+            if self.last_running:
+                note = "Проверка шла при работающем обходе."
+            else:
+                note = "Обход выключен: проверка шла напрямую, без zapret."
+            if not self.var_discord.get():
+                note += "\nDiscord выключен в zapret (проверка Discord не выполнялась)."
+            text = header + "\n\n" + "\n".join(lines_out) + "\n\n" + note
+            if failed:
+                messagebox.showwarning(APP_NAME, text, parent=self.tk)
+            else:
+                messagebox.showinfo(APP_NAME, text, parent=self.tk)
 
         # ---------------- переключатели ----------------
 
@@ -2247,11 +2516,11 @@ def run_gui() -> int:
             assert self.engine is not None
             self.engine.stop()
 
-        def _test_one_strategy(self, fn: str, discord: bool, exclusions: list[str]):
+        def _test_one_strategy(self, fn: str, discord: bool, exclusions: list[str], boost: list[str]):
             """Возвращает (ok, ms, error). ok=None — проверка отменена."""
             assert self.engine is not None
             try:
-                self.engine.start(fn, discord, exclusions)
+                self.engine.start(fn, discord, exclusions, boost)
             except EngineError as exc:
                 self.engine.stop()
                 return False, None, str(exc).replace("\n", " ")
@@ -2285,21 +2554,33 @@ def run_gui() -> int:
             strategy = self.cfg.get("strategy", "")
             discord = bool(self.cfg.get("discord_enabled", False))
             exclusions = list(self.cfg.get("exclusions") or [])
+            boost = list(self.cfg.get("boost_domains") or [])
 
             def work():
                 assert self.engine is not None
                 self.engine.stop()
-                self.engine.start(strategy, discord, exclusions)
+                self.engine.start(strategy, discord, exclusions, boost)
                 return True
 
             self.submit(work, self._on_started, self._on_worker_error)
 
-        # ---------------- пользовательские исключения ----------------
+        # ---------------- пользовательские исключения и Boost ----------------
 
         def _refresh_exclusions_list(self) -> None:
             self.lst_excl.delete(0, "end")
             for host in self.cfg.get("exclusions") or []:
                 self.lst_excl.insert("end", host)
+
+        def _refresh_boost_list(self) -> None:
+            self.lst_boost.delete(0, "end")
+            for host in self.cfg.get("boost_domains") or []:
+                self.lst_boost.insert("end", host)
+
+        def _domain_restart_or_idle(self) -> None:
+            if self.engine is not None and self.engine.is_running():
+                self._begin_restart()
+            else:
+                self._refresh_idle()
 
         def on_add_exclusion(self) -> None:
             if self.busy:
@@ -2317,20 +2598,25 @@ def run_gui() -> int:
                 )
                 return
             exclusions = list(self.cfg.get("exclusions") or [])
+            boost = list(self.cfg.get("boost_domains") or [])
             if host in exclusions:
                 self._append_log(f"Уже в исключениях: {host}")
                 self.var_excl.set("")
                 return
             exclusions.append(host)
+            moved = host in boost
+            if moved:
+                boost = [x for x in boost if x != host]
+                self.cfg["boost_domains"] = boost
             self.cfg["exclusions"] = exclusions
             save_config(self.cfg)
             self.var_excl.set("")
             self._refresh_exclusions_list()
+            self._refresh_boost_list()
             self._append_log(f"Добавлено в исключения: {host} (zapret не обрабатывает этот сайт)")
-            if self.engine is not None and self.engine.is_running():
-                self._begin_restart()
-            else:
-                self._refresh_idle()
+            if moved:
+                self._append_log(f"Убрано из Boost: {host}")
+            self._domain_restart_or_idle()
 
         def on_remove_exclusion(self) -> None:
             if self.busy:
@@ -2347,10 +2633,64 @@ def run_gui() -> int:
             save_config(self.cfg)
             self._refresh_exclusions_list()
             self._append_log(f"Удалено из исключений: {removed}")
-            if self.engine is not None and self.engine.is_running():
-                self._begin_restart()
-            else:
-                self._refresh_idle()
+            self._domain_restart_or_idle()
+
+        def on_add_boost(self) -> None:
+            if self.busy:
+                return
+            raw = self.var_boost.get()
+            host = normalize_exclusion(raw)
+            if not host:
+                messagebox.showwarning(
+                    APP_NAME,
+                    "Не удалось распознать адрес.\n\n"
+                    "Введите домен или ссылку, например:\n"
+                    "example.com\n"
+                    "https://example.com/",
+                    parent=self.tk,
+                )
+                return
+            boost = list(self.cfg.get("boost_domains") or [])
+            exclusions = list(self.cfg.get("exclusions") or [])
+            if host in boost:
+                self._append_log(f"Уже в Boost: {host}")
+                self.var_boost.set("")
+                return
+            if host in DEADLOCK_DOMAINS:
+                self._append_log(f"Уже обрабатывается автоматически (домен Deadlock): {host}")
+                self.var_boost.set("")
+                return
+            boost.append(host)
+            moved = host in exclusions
+            if moved:
+                exclusions = [x for x in exclusions if x != host]
+                self.cfg["exclusions"] = exclusions
+            self.cfg["boost_domains"] = boost
+            save_config(self.cfg)
+            self.var_boost.set("")
+            self._refresh_boost_list()
+            self._refresh_exclusions_list()
+            self._append_log(f"Добавлено в Boost: {host} (zapret обрабатывает этот сайт)")
+            if moved:
+                self._append_log(f"Убрано из исключений: {host}")
+            self._domain_restart_or_idle()
+
+        def on_remove_boost(self) -> None:
+            if self.busy:
+                return
+            sel = self.lst_boost.curselection()
+            if not sel:
+                return
+            idx = int(sel[0])
+            boost = list(self.cfg.get("boost_domains") or [])
+            if idx < 0 or idx >= len(boost):
+                return
+            removed = boost.pop(idx)
+            self.cfg["boost_domains"] = boost
+            save_config(self.cfg)
+            self._refresh_boost_list()
+            self._append_log(f"Удалено из Boost: {removed}")
+            self._domain_restart_or_idle()
 
         # ---------------- проверка стратегий и автоподбор ----------------
 
@@ -2367,6 +2707,7 @@ def run_gui() -> int:
             save_config(self.cfg)
             discord = bool(self.cfg["discord_enabled"])
             exclusions = list(self.cfg.get("exclusions") or [])
+            boost = list(self.cfg.get("boost_domains") or [])
             prev_strategy = self.cfg.get("strategy", "")
             was_running = bool(self.engine.is_running())
             total = len(names_to_test)
@@ -2393,7 +2734,7 @@ def run_gui() -> int:
                             f"Проверка {i}/{t}: {display_name(name)}"
                         )
                     )
-                    ok, ms, err = self._test_one_strategy(fn, discord, exclusions)
+                    ok, ms, err = self._test_one_strategy(fn, discord, exclusions, boost)
                     if ok is None:
                         break
                     tested_count += 1
@@ -2410,7 +2751,7 @@ def run_gui() -> int:
                 if not cancelled and was_running and prev_strategy and self.engine is not None:
                     # Возвращаем обход в рабочее состояние, если он был запущен до проверки.
                     try:
-                        self.engine.start(prev_strategy, discord, exclusions)
+                        self.engine.start(prev_strategy, discord, exclusions, boost)
                     except Exception as exc:  # noqa: BLE001
                         self.post_log("Не удалось вернуть прежнюю стратегию: " + str(exc).replace("\n", " "))
                 return {"cancelled": cancelled, "count": tested_count, "ok": ok_count, "total": total}
@@ -2465,6 +2806,7 @@ def run_gui() -> int:
             save_config(self.cfg)
             discord = bool(self.cfg["discord_enabled"])
             exclusions = list(self.cfg.get("exclusions") or [])
+            boost = list(self.cfg.get("boost_domains") or [])
             self.cancel_event.clear()
             self._set_busy("auto", "Подбор стратегии…", "Проверяю доступность интернета", self.BLUE)
 
@@ -2488,7 +2830,7 @@ def run_gui() -> int:
                             f"Проверка {i}/{t}: {display_name(name)}"
                         )
                     )
-                    ok, ms, err = self._test_one_strategy(fn, discord, exclusions)
+                    ok, ms, err = self._test_one_strategy(fn, discord, exclusions, boost)
                     if ok is None:
                         return None
                     self.post_call(lambda name=fn, res=ok, t=ms: self._apply_test_result(name, res, t))
@@ -2538,9 +2880,26 @@ def run_gui() -> int:
         def _tick(self) -> None:
             if not self.busy and self.engine is not None:
                 running = self.engine.is_running()
-                if running != self.last_running:
-                    if not running and self.last_running:
-                        self._append_log("winws2 неожиданно завершился — обход остановлен.")
+                if self.last_running and not running:
+                    # winws2 работал и завершился сам (не через кнопку «Остановить»).
+                    code = self.engine.exit_code()
+                    tail = self.engine.unexpected_exit_details()
+                    self.crashed = True
+                    self.last_running = False
+                    suffix = f" (код {code})" if code is not None else ""
+                    self._append_log(f"winws2 неожиданно завершился{suffix} — обход остановлен.")
+                    if tail:
+                        last_line = next(
+                            (ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), ""
+                        )
+                        if last_line:
+                            self._append_log("winws2: " + last_line[:300])
+                    self._refresh_idle()
+                    try:
+                        self.tk.bell()
+                    except Exception:
+                        pass
+                elif running != self.last_running:
                     self._refresh_idle()
             self.tk.after(1000, self._tick)
 
