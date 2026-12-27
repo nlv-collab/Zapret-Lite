@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Zapret Lite 1.7.2 — современный минималистичный интерфейс в стиле Windows 11 (CustomTkinter).
+"""Zapret Lite 1.7.3 — современный минималистичный интерфейс в стиле Windows 11 (CustomTkinter).
 
 Рабочая версия: интерфейс связан с реальным движком zapret 2.0.0 (winws2).
   * безрамочное окно со скруглёнными углами, перетаскивание за шапку;
@@ -68,7 +68,7 @@ core = _load_backend()
 
 
 APP_TITLE = "Zapret Lite"
-APP_VERSION = "1.7.2"
+APP_VERSION = "1.7.3"
 WINWS_NAME = "winws2"
 GITHUB_URL = "https://github.com/nlv-collab/Zapret-Lite"
 

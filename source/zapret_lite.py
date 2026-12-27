@@ -139,6 +139,26 @@ TWITCH_DOMAINS = [
     "klipy.com",
 ]
 
+# Популярные каналы Twitch для проверки реального HLS-потока.
+# Автоподбор берёт из них те, что сейчас в эфире, и проверяет плейлист и сегмент.
+TWITCH_HLS_CHANNELS = [
+    "xqc",
+    "kaicenat",
+    "jynxzi",
+    "caseoh_",
+    "tarik",
+    "shroud",
+    "summit1g",
+    "lirik",
+    "zackrawrr",
+    "asmongold",
+    "hasanabi",
+    "ishowspeed",
+    "fanum",
+    "s0mcs",
+    "stableronaldo",
+]
+
 INSTAGRAM_DOMAINS = [
     "instagram.com",
     "www.instagram.com",
@@ -1023,15 +1043,20 @@ def _short_net_error(exc: BaseException) -> str:
     return text[:80]
 
 
-def http_get(url: str, timeout: float = 6.0, max_bytes: int = 65536) -> dict:
+def http_get(
+    url: str,
+    timeout: float = 6.0,
+    max_bytes: int = 65536,
+    headers: dict[str, str] | None = None,
+) -> dict:
     """GET-запрос без прокси. Возвращает статус, байты, тело и время ответа."""
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ZapretLite/1.0",
-            "Cache-Control": "no-cache",
-        },
-    )
+    request_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ZapretLite/1.0",
+        "Cache-Control": "no-cache",
+    }
+    if headers:
+        request_headers.update(headers)
+    req = urllib.request.Request(url, headers=request_headers)
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         urllib.request.HTTPSHandler(context=ssl.create_default_context()),
@@ -1083,23 +1108,294 @@ def base_internet_ok(timeout: float = 4.0) -> bool:
     return http_ok("https://ya.ru", timeout=timeout)
 
 
+TWITCH_GQL_URL = "https://gql.twitch.tv/gql"
+TWITCH_GQL_CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko"
+
+
+def _http_post_json(url: str, payload: dict, timeout: float, headers: dict[str, str]) -> dict:
+    """POST JSON без прокси (для публичного GraphQL Twitch)."""
+    all_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ZapretLite/1.0",
+        "Content-Type": "application/json",
+        **headers,
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=all_headers,
+    )
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+    )
+    t0 = time.monotonic()
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            code = int(getattr(resp, "status", 0))
+            body = resp.read(262144)
+            return {
+                "ok": 200 <= code < 300,
+                "status": code,
+                "bytes": len(body),
+                "body": body,
+                "ms": int((time.monotonic() - t0) * 1000),
+                "error": "",
+            }
+    except urllib.error.HTTPError as e:
+        try:
+            e.read(64)
+        except Exception:
+            pass
+        return {
+            "ok": False,
+            "status": int(e.code),
+            "bytes": 0,
+            "body": b"",
+            "ms": int((time.monotonic() - t0) * 1000),
+            "error": f"HTTP {e.code}",
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "status": 0,
+            "bytes": 0,
+            "body": b"",
+            "ms": int((time.monotonic() - t0) * 1000),
+            "error": _short_net_error(exc),
+        }
+
+
+def _twitch_parse_variant_urls(master_text: str) -> list[str]:
+    """Достаёт URL вариантов качества из master-плейлиста Twitch."""
+    urls: list[str] = []
+    expect_variant = False
+    for raw in master_text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#EXT-X-STREAM-INF"):
+            expect_variant = True
+            continue
+        if line.startswith("#"):
+            # На случай EXT-X-MEDIA с отдельным URI аудио/видео.
+            m = re.search(r'URI="([^"]+)"', line)
+            if m and ".m3u8" in m.group(1) and m.group(1) not in urls:
+                urls.append(m.group(1))
+            continue
+        if expect_variant or ".m3u8" in line:
+            if line not in urls:
+                urls.append(line)
+            expect_variant = False
+    return urls
+
+
+def _twitch_first_segment(variant_text: str) -> str:
+    """Первый сегмент из variant-плейлиста (строки без #)."""
+    for raw in variant_text.splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#"):
+            return line
+    return ""
+
+
+def _twitch_master_url(channel: str, token: dict) -> str:
+    params = {
+        "allow_source": "true",
+        "allow_audio_only": "true",
+        "fast_bread": "true",
+        "p": "1234567",
+        "player_backend": "mediaplayer",
+        "playlist_include_framerate": "true",
+        "reassignments_supported": "true",
+        "supported_codecs": "avc1",
+        "transcode_mode": "cbr_v1",
+        "sig": str(token.get("signature") or ""),
+        "token": str(token.get("value") or ""),
+    }
+    return (
+        "https://usher.ttvnw.net/api/channel/hls/"
+        + urllib.parse.quote(channel)
+        + ".m3u8?"
+        + urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+    )
+
+
+def _twitch_hls_probe(timeout: float = 4.0) -> dict:
+    """Проверяет реальный поток Twitch: токен → master → variant → сегмент.
+
+    Сайт и плеер Twitch могут открываться, даже когда HLS-поток не грузится
+    (например, стратегия ломает TLS у *.playlist.ttvnw.net). Возвращает
+    {"ok": bool, "detail": str, "skipped": bool}.
+    """
+    t0 = time.monotonic()
+    budget = max(4.0, min(5.5, timeout + 1.5))
+    deadline = t0 + budget
+
+    def remaining(cap: float) -> float:
+        return max(0.6, min(cap, deadline - time.monotonic()))
+
+    def elapsed_ms() -> int:
+        return int((time.monotonic() - t0) * 1000)
+
+    # 1. Один запрос GraphQL сразу по всем каналам-кандидатам.
+    parts = []
+    for i, channel in enumerate(TWITCH_HLS_CHANNELS):
+        name = json.dumps(channel)
+        parts.append(
+            f"c{i}: streamPlaybackAccessToken(channelName: {name}, "
+            'params: {platform: "web", playerBackend: "mediaplayer", playerType: "site"}) '
+            "{ value signature }"
+        )
+    query = "query PlaybackAccessTokens {\n" + "\n".join(parts) + "\n}"
+    gql = _http_post_json(
+        TWITCH_GQL_URL,
+        {"query": query},
+        timeout=remaining(2.4),
+        headers={
+            "Client-ID": TWITCH_GQL_CLIENT_ID,
+            "Origin": "https://www.twitch.tv",
+            "Referer": "https://www.twitch.tv/",
+        },
+    )
+    if not gql["ok"]:
+        return {
+            "ok": False,
+            "detail": f"Twitch GQL: {gql['error'] or 'HTTP ' + str(gql['status'])} · {elapsed_ms()} мс",
+            "skipped": False,
+        }
+    try:
+        data = json.loads(gql["body"].decode("utf-8", "ignore")).get("data") or {}
+    except Exception:  # noqa: BLE001
+        return {"ok": False, "detail": f"Twitch GQL: некорректный ответ · {elapsed_ms()} мс", "skipped": False}
+    tokens: list[tuple[str, dict]] = []
+    for i, channel in enumerate(TWITCH_HLS_CHANNELS):
+        tok = data.get(f"c{i}")
+        if isinstance(tok, dict) and tok.get("value") and tok.get("signature"):
+            tokens.append((channel, tok))
+    if not tokens:
+        return {"ok": True, "detail": "Twitch: нет данных о трансляциях (проверка потока пропущена)", "skipped": True}
+
+    # 2. Параллельно запрашиваем master-плейлисты: 404 = канал не в эфире.
+    with ThreadPoolExecutor(max_workers=min(16, len(tokens))) as pool:
+        master_results = list(
+            pool.map(
+                lambda item: (
+                    item[0],
+                    http_get(_twitch_master_url(item[0], item[1]), timeout=remaining(2.5), max_bytes=262144),
+                ),
+                tokens,
+            )
+        )
+    live_masters: list[tuple[str, str]] = []
+    master_errors: list[tuple[str, dict]] = []
+    for channel, res in master_results:
+        if res["ok"]:
+            urls = _twitch_parse_variant_urls(res["body"].decode("utf-8", "ignore"))
+            if urls:
+                live_masters.append((channel, urls[0]))
+        elif res["status"] != 404:
+            master_errors.append((channel, res))
+    if not live_masters:
+        # Каналы не в эфире — проверка потока невозможна, стратегию не штрафуем.
+        # Ошибки сети/TLS у usher считаем проблемой стратегии.
+        if master_errors and not any(res["status"] == 404 for _ch, res in master_results):
+            ch, res = master_errors[0]
+            return {
+                "ok": False,
+                "detail": f"Twitch usher ({ch}): {res['error'] or 'HTTP ' + str(res['status'])} · {elapsed_ms()} мс",
+                "skipped": False,
+            }
+        return {"ok": True, "detail": "Twitch: нет активных трансляций (проверка потока пропущена)", "skipped": True}
+
+    # 3. Проверяем variant-плейлисты (до трёх живых каналов параллельно).
+    # Именно здесь чаще всего ломается стратегия: TLS-рукопожатие с
+    # *.playlist.ttvnw.net висит по таймауту, хотя сайт и плеер открыты.
+    chosen = live_masters[:3]
+    with ThreadPoolExecutor(max_workers=len(chosen)) as pool:
+        variant_results = list(
+            pool.map(
+                lambda item: (
+                    item[0],
+                    item[1],
+                    http_get(item[1], timeout=remaining(2.4), max_bytes=262144),
+                ),
+                chosen,
+            )
+        )
+    valid_variants: list[tuple[str, str, str]] = []
+    variant_error = ""
+    for channel, var_url, res in variant_results:
+        if res["ok"]:
+            text = res["body"].decode("utf-8", "ignore")
+            seg = _twitch_first_segment(text)
+            if "#EXTM3U" in text and seg:
+                valid_variants.append((channel, var_url, seg))
+            elif not variant_error:
+                variant_error = f"пустой плейлист потока ({channel})"
+        elif not variant_error:
+            variant_error = f"{res['error'] or 'HTTP ' + str(res['status'])} ({channel})"
+    if not valid_variants:
+        return {
+            "ok": False,
+            "detail": f"Twitch: плейлист потока не открылся — {variant_error or 'нет ответа'} · {elapsed_ms()} мс",
+            "skipped": False,
+        }
+
+    # 4. Тянем начало первого видеосегмента — подтверждаем, что поток реально идёт.
+    with ThreadPoolExecutor(max_workers=min(2, len(valid_variants))) as pool:
+        segment_results = list(
+            pool.map(
+                lambda item: (
+                    item[0],
+                    http_get(
+                        urllib.parse.urljoin(item[1], item[2]),
+                        timeout=remaining(2.4),
+                        max_bytes=4096,
+                        headers={"Range": "bytes=0-2047"},
+                    ),
+                ),
+                valid_variants[:2],
+            )
+        )
+    for channel, res in segment_results:
+        if res["ok"] and int(res.get("bytes") or 0) >= 188:
+            return {
+                "ok": True,
+                "detail": f"Twitch: поток загружается ({channel}) · {elapsed_ms()} мс",
+                "skipped": False,
+            }
+    ch, res = segment_results[0]
+    return {
+        "ok": False,
+        "detail": f"Twitch: видеосегмент не загрузился ({ch}) — {res['error'] or 'HTTP ' + str(res['status'])} · {elapsed_ms()} мс",
+        "skipped": False,
+    }
+
+
 def youtube_ok(timeout: float = 4.0) -> bool:
     targets = [
         "https://www.youtube.com/generate_204",
         "https://i.ytimg.com/generate_204",
+        # Внутренний API YouTube: без него сайт открывается, а плеер не может
+        # получить данные для воспроизведения (например, на ALT7).
+        "https://youtubei.googleapis.com/generate_204",
         # Видео-CDNF: без рабочего googlevideo ролики не воспроизводятся,
         # даже если сайт YouTube и превью открываются.
         "https://redirector.googlevideo.com/generate_204",
         # Deadlock / Better Builds: некоторые стратегии ломают рукопожатие с сайтом.
         "https://builds.braydendwyer.com/",
-        # Twitch включён всегда, поэтому стратегия считается рабочей только если
-        # открываются и сайт, и плеер.
+        # Twitch включён всегда: сайт и плеер — быстрая проверка.
         "https://www.twitch.tv/",
         "https://player.twitch.tv/?channel=twitch&parent=localhost",
     ]
     with ThreadPoolExecutor(max_workers=len(targets)) as pool:
         results = list(pool.map(lambda u: http_ok(u, timeout=timeout), targets))
-    return all(results)
+    if not all(results):
+        return False
+    # Сайт/плеер Twitch открываются и без рабочего видео, поэтому отдельно
+    # проверяем настоящий HLS-поток (master → variant → сегмент). Без этого
+    # автоподбор выбирал ALT7, где Twitch открывается, но видео не грузится.
+    return bool(_twitch_hls_probe(timeout).get("ok"))
 
 
 def _format_http_detail(res: dict) -> str:
@@ -1168,6 +1464,7 @@ def diagnose_network(discord_enabled: bool, timeout: float = 6.0) -> list[dict]:
         ("base", "Базовый интернет (ya.ru)", "https://ya.ru"),
         ("yt_site", "YouTube: сайт", "https://www.youtube.com/generate_204"),
         ("yt_img", "YouTube: превью", "https://i.ytimg.com/generate_204"),
+        ("yt_api", "YouTube: API (youtubei)", "https://youtubei.googleapis.com/generate_204"),
         ("yt_video", "YouTube: видеосервер (googlevideo)", "https://redirector.googlevideo.com/generate_204"),
         ("twitch", "Twitch: сайт", "https://www.twitch.tv/"),
         ("twitch_player", "Twitch: плеер", "https://player.twitch.tv/?channel=twitch&parent=localhost"),
@@ -1178,18 +1475,25 @@ def diagnose_network(discord_enabled: bool, timeout: float = 6.0) -> list[dict]:
             ("dc_gw", "Discord: Gateway", "https://gateway.discord.gg"),
         ]
     results: dict[str, dict] = {}
-    with ThreadPoolExecutor(max_workers=len(jobs) + 1) as pool:
+    with ThreadPoolExecutor(max_workers=len(jobs) + 3) as pool:
         futures = {
             pool.submit(http_get, url, timeout, 256): key for key, _name, url in jobs
         }
         deadlock_future = pool.submit(_deadlock_diagnostic, timeout)
+        twitch_video_future = pool.submit(_twitch_hls_probe, timeout)
         for fut, key in futures.items():
             results[key] = fut.result()
         deadlock = deadlock_future.result()
-    out = [
-        {"name": name, "ok": bool(results[key]["ok"]), "detail": _format_http_detail(results[key])}
-        for key, name, _url in jobs
-    ]
+        twitch_video = twitch_video_future.result()
+    out: list[dict] = []
+    for key, name, _url in jobs:
+        out.append({"name": name, "ok": bool(results[key]["ok"]), "detail": _format_http_detail(results[key])})
+        if key == "twitch_player":
+            out.append({
+                "name": "Twitch: видеопоток",
+                "ok": bool(twitch_video.get("ok")),
+                "detail": str(twitch_video.get("detail") or ""),
+            })
     out.extend(deadlock)
     return out
 
@@ -1389,6 +1693,7 @@ class WinwsEngine:
 
 AUTOSELECT_PRIORITY = [
     "general (FAKE TLS AUTO ALT).bat",
+    "general (EXP).bat",
     "general (ALT5).bat",
     "general (ALT11).bat",
     "general (ALT4).bat",
@@ -1446,6 +1751,21 @@ def run_selftest() -> int:
         report(isinstance(cfg.get("boost_domains"), list), "config: boost_domains list")
         report("exclusions" not in cfg, "config: user exclusions removed (1.4.0)")
         report(TRAY_AVAILABLE, "tray: pystray + Pillow available")
+        sample_master = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080\n"
+            "https://euc13.playlist.ttvnw.net/v1/playlist/example.m3u8\n"
+        )
+        sample_variant = (
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.000,\n"
+            "https://video-weaver.example.ttvnw.net/v1/segment/abc.ts\n"
+        )
+        report(
+            _twitch_parse_variant_urls(sample_master) == ["https://euc13.playlist.ttvnw.net/v1/playlist/example.m3u8"]
+            and _twitch_first_segment(sample_variant) == "https://video-weaver.example.ttvnw.net/v1/segment/abc.ts"
+            and len(TWITCH_HLS_CHANNELS) >= 8,
+            "twitch HLS parser + live channel list",
+        )
 
         def check_set(label: str, tdir: Path, set_names: list[str], require_discord_on: bool) -> None:
             for mode in (False, True):
