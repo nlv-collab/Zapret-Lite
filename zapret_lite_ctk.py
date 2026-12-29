@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Zapret Lite 1.7.3 — современный минималистичный интерфейс в стиле Windows 11 (CustomTkinter).
+"""Zapret Lite 1.7.4 — современный минималистичный интерфейс в стиле Windows 11 (CustomTkinter).
 
 Рабочая версия: интерфейс связан с реальным движком zapret 2.0.0 (winws2).
   * безрамочное окно со скруглёнными углами, перетаскивание за шапку;
   * вкладки «Обход», «Домены», «Журнал»;
   * карточка статуса, карточка Discord, список стратегий с фильтром и бейджами;
   * запуск/остановка winws2, автоподбор, переключение двойным кликом, Boost;
-  * выбор папки стратегий, трей, автовосстановление при падении winws2.
+  * выбор папки стратегий, трей, автовосстановление при падении winws2;
+  * фоновая проверка потока Twitch/YouTube и переподбор стратегии при сбое.
 
 Запуск из исходников (рядом должна лежать папка source/zapret_lite.py):
     pip install customtkinter pillow pystray
@@ -68,13 +69,22 @@ core = _load_backend()
 
 
 APP_TITLE = "Zapret Lite"
-APP_VERSION = "1.7.3"
+APP_VERSION = "1.7.4"
 WINWS_NAME = "winws2"
 GITHUB_URL = "https://github.com/nlv-collab/Zapret-Lite"
 
 WINDOW_W = 620
 WINDOW_H = 760
 CARD_RADIUS = 12
+
+# Фоновая проверка потока: пока обход работает, раз в минуту проверяем YouTube и
+# настоящий видеопоток Twitch. Два сбоя подряд — переподбор другой стратегии.
+STREAM_WATCH_FIRST_DELAY = 20.0
+STREAM_WATCH_INTERVAL = 60.0
+STREAM_WATCH_RETRY = 15.0
+STREAM_WATCH_FAILS_LIMIT = 2
+STREAM_RECOVERY_CANDIDATES = 6
+STREAM_WATCH_COOLDOWN = 180.0
 
 FONT_UI = "Segoe UI"
 
@@ -567,6 +577,11 @@ class ZapretApp(ctk.CTk):
         self.crashed = False
         self._auto_recovery = False
         self._tick_job = None
+        self._stream_failures = 0
+        self._stream_probe_inflight = False
+        self._stream_next_check = 0.0
+        self._stream_epoch = 0
+        self._stream_start_delay = STREAM_WATCH_FIRST_DELAY
 
         self._load_state()
         self._build_ui()
@@ -1969,7 +1984,7 @@ class ZapretApp(ctk.CTk):
             return
         if self.busy:
             self._pending_quit = True
-            if self.busy_name == "auto":
+            if self.busy_name in ("auto", "stream"):
                 self._cancel.set()
             self._log("Дожидаюсь завершения операции…")
             return
@@ -2227,6 +2242,9 @@ class ZapretApp(ctk.CTk):
         self._log(f"Обход запущен: {name} · Discord: {'вкл' if self.discord_on else 'выкл'}.")
         if self._hidden_in_tray:
             self._notify(f"Обход запущен: {name}")
+        delay = getattr(self, "_stream_start_delay", STREAM_WATCH_FIRST_DELAY)
+        self._stream_start_delay = STREAM_WATCH_FIRST_DELAY
+        self._reset_stream_watch(delay=delay)
         self._refresh_strategies()
         self._refresh_status_ui()
 
@@ -2250,6 +2268,7 @@ class ZapretApp(ctk.CTk):
         self.running = False
         self.crashed = False
         self._last_running = False
+        self._reset_stream_watch()
         self._log("Обход остановлен.")
         self._refresh_strategies()
         self._refresh_status_ui()
@@ -2291,6 +2310,7 @@ class ZapretApp(ctk.CTk):
             self._task_error(core.EngineError("winws2 завершился сразу после запуска"), "Не удалось переключить стратегию")
             return
         self._log(f"Стратегия переключена: {name} · Discord: {'вкл' if self.discord_on else 'выкл'}.")
+        self._reset_stream_watch(delay=STREAM_WATCH_FIRST_DELAY)
         self._refresh_strategies()
         self._refresh_status_ui()
 
@@ -2489,6 +2509,203 @@ class ZapretApp(ctk.CTk):
             else:
                 self._show_error("Автоподбор не удался", str(exc))
 
+    # ------------------------------------- фоновая проверка потока Twitch/YouTube
+
+    def _reset_stream_watch(self, delay: float = 0.0) -> None:
+        self._stream_epoch = int(getattr(self, "_stream_epoch", 0)) + 1
+        self._stream_failures = 0
+        self._stream_probe_inflight = False
+        self._stream_next_check = time.monotonic() + max(0.0, delay)
+
+    def _maybe_stream_watch(self) -> None:
+        if self._quitting or self.busy or self.crashed or not self.running:
+            return
+        if not self._engine_running() or self._stream_probe_inflight:
+            return
+        if time.monotonic() < self._stream_next_check:
+            return
+        strategy = self.cfg.get("strategy")
+        if not strategy:
+            return
+        epoch = self._stream_epoch
+        self._stream_probe_inflight = True
+        self._stream_next_check = time.monotonic() + STREAM_WATCH_INTERVAL
+
+        def probe() -> None:
+            try:
+                ok = bool(core.youtube_ok(3.2))
+            except Exception:  # noqa: BLE001
+                ok = False
+            if self._quitting:
+                return
+            try:
+                self._events.put(lambda: self._on_stream_probe_done(ok, epoch, strategy))
+            except Exception:  # noqa: BLE001
+                pass
+
+        threading.Thread(target=probe, daemon=True, name="ZapretLiteStreamWatch").start()
+
+    def _on_stream_probe_done(self, ok: bool, epoch: int, strategy: str) -> None:
+        if self._quitting or epoch != self._stream_epoch:
+            return
+        self._stream_probe_inflight = False
+        if self.busy or self.crashed or not self.running or not self._engine_running():
+            return
+        if self.cfg.get("strategy") != strategy:
+            return
+        if ok:
+            if self._stream_failures:
+                self._log("Проверка потока: Twitch и YouTube снова работают.")
+            self._stream_failures = 0
+            self._stream_next_check = time.monotonic() + STREAM_WATCH_INTERVAL
+            return
+        self._stream_failures += 1
+        short = core.short_display_name(strategy)
+        if self._stream_failures < STREAM_WATCH_FAILS_LIMIT:
+            self._log(
+                f"Проверка потока: {short} не открывает Twitch/YouTube "
+                f"({self._stream_failures}/{STREAM_WATCH_FAILS_LIMIT}), "
+                f"перепроверю через {STREAM_WATCH_RETRY:.0f} с."
+            )
+            self._stream_next_check = time.monotonic() + STREAM_WATCH_RETRY
+            return
+        self._stream_failures = 0
+        self._log(f"Проверка потока: {short} не открывает Twitch/YouTube — подбираю другую стратегию…")
+        self._start_stream_recovery()
+
+    def _update_stream_progress(self, index: int, total: int, fn: str) -> None:
+        if self._quitting:
+            return
+        self.busy_sub = f"Проверяю {core.short_display_name(fn)} ({index + 1}/{total})"
+        self._refresh_status_ui()
+
+    def _start_stream_recovery(self) -> None:
+        if self.busy or self.engine is None or not self._engine_running():
+            return
+        prev = self.cfg.get("strategy")
+        if prev not in self.names:
+            return
+        order = core.candidate_order(self.cfg, self.names)
+        others = [x for x in order if x != prev][:STREAM_RECOVERY_CANDIDATES]
+        order = others + [prev]
+        self._cancel = threading.Event()
+        cancel = self._cancel
+        engine = self.engine
+        discord = bool(self.discord_on)
+        boost = list(self.boost_domains)
+        total = len(order)
+        self._set_busy("stream", "Переподбор…", "Twitch не грузится — проверяю другие стратегии")
+        if self._hidden_in_tray:
+            self._notify("Twitch перестал грузиться. Подбираю другую стратегию…")
+        prefix = "Проверка потока"
+
+        def work():
+            try:
+                engine.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            if cancel.is_set():
+                return None
+            try:
+                base_ok = bool(core.base_internet_ok(4.0))
+            except Exception:  # noqa: BLE001
+                base_ok = False
+            if not base_ok:
+                return None
+            for i, fn in enumerate(order):
+                if cancel.is_set():
+                    return None
+                self._events.put(lambda i=i, fn=fn: self._update_stream_progress(i, total, fn))
+                ok = False
+                ms = None
+                ping_ms = None
+                try:
+                    engine.start(fn, discord, boost)
+                    time.sleep(1.4)
+                    if not engine.is_running():
+                        raise core.EngineError("winws2 завершился сразу после запуска")
+                    if cancel.is_set():
+                        return None
+                    t0 = time.perf_counter()
+                    ok = bool(core.youtube_ok(3.2))
+                    if cancel.is_set():
+                        return None
+                    ms = int((time.perf_counter() - t0) * 1000) if ok else None
+                    if ok:
+                        ping_ms = tcp_ping()
+                except Exception:  # noqa: BLE001
+                    ok, ms, ping_ms = False, None, None
+                finally:
+                    try:
+                        engine.stop()
+                    except Exception:  # noqa: BLE001
+                        pass
+                rec = {"ok": bool(ok), "tested": time.strftime("%H:%M"), "ms": ms, "ping_ms": ping_ms}
+                self._events.put(lambda fn=fn, rec=rec: self._on_strategy_tested(prefix, fn, rec))
+                if cancel.is_set():
+                    return None
+                if ok:
+                    return fn
+            return None
+
+        self._run_bg(
+            work,
+            lambda result, prev=prev: self._on_stream_recovery_done(result, prev),
+            self._on_stream_recovery_error,
+        )
+
+    def _on_stream_recovery_done(self, result: str | None, prev: str) -> None:
+        self._clear_busy()
+        if self._after_task():
+            return
+        if self._cancel.is_set():
+            self.running = False
+            self._last_running = False
+            self._log("Переподбор отменён.")
+            self._refresh_status_ui()
+            return
+        self._stream_failures = 0
+        self._stream_next_check = time.monotonic() + STREAM_WATCH_COOLDOWN
+        prev_short = core.short_display_name(prev)
+        fallback = result is None
+        if fallback:
+            result = prev
+            note = f"Проверка потока: лучшей стратегии не нашлось — возвращаю {prev_short}."
+        elif result == prev:
+            note = f"Проверка потока: {prev_short} снова работает — оставляю её."
+        else:
+            note = f"Проверка потока: переключился на стратегию {core.short_display_name(result)}."
+        self._stream_start_delay = STREAM_WATCH_COOLDOWN if fallback else STREAM_WATCH_FIRST_DELAY
+        self.cfg["strategy"] = result
+        self.cfg["last_good"] = result
+        self._save_cfg()
+        self.selected_id = result
+        self.crashed = False
+        self._log(note)
+        self._refresh_strategies()
+        self._refresh_status_ui()
+        if self._hidden_in_tray and result != prev:
+            self._notify(f"Twitch снова работает: {core.short_display_name(result)}")
+        self._begin_start(prompt=False, kill_official=True)
+
+    def _on_stream_recovery_error(self, exc: Exception) -> None:
+        self._clear_busy()
+        if self._after_task():
+            return
+        self._stream_failures = 0
+        self.running = False
+        self._last_running = False
+        self._log(
+            f"Проверка потока: не удалось переподобрать стратегию — {exc}. "
+            "Нажмите «⚡ Автоподбор»."
+        )
+        if self._hidden_in_tray:
+            self._notify(
+                "Twitch перестал грузиться, переподобрать не удалось. "
+                "Откройте Zapret Lite и нажмите «⚡ Автоподбор»."
+            )
+        self._refresh_status_ui()
+
     # ---------------------------------------------- падение winws2 и восстановление
 
     def _can_auto_recover(self) -> bool:
@@ -2540,6 +2757,8 @@ class ZapretApp(ctk.CTk):
                         self.running = now
                         if not self.crashed or now:
                             self._refresh_status_ui()
+                if not self._quitting and not self.busy:
+                    self._maybe_stream_watch()
             if not self._quitting:
                 self._tick_job = self.after(500, self._tick)
         except Exception:
@@ -2636,6 +2855,7 @@ class ZapretApp(ctk.CTk):
             except Exception:
                 pass
         self._make_engine()
+        self._reset_stream_watch(delay=STREAM_WATCH_FIRST_DELAY)
         self.crashed = False
         self.running = False
         self._last_running = False
