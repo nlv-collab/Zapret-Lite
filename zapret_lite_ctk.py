@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Zapret Lite 1.7.5 - современный минималистичный интерфейс в стиле Windows 11 (CustomTkinter).
+"""Zapret Lite 1.7.6 - современный минималистичный интерфейс в стиле Windows 11 (CustomTkinter).
 
 Рабочая версия: интерфейс связан с реальным движком zapret 2.0.0 (winws2).
   * безрамочное окно со скруглёнными углами, перетаскивание за шапку;
@@ -69,7 +69,7 @@ core = _load_backend()
 
 
 APP_TITLE = "Zapret Lite"
-APP_VERSION = "1.7.5"
+APP_VERSION = "1.7.6"
 WINWS_NAME = "winws2"
 GITHUB_URL = "https://github.com/nlv-collab/Zapret-Lite"
 
@@ -81,8 +81,8 @@ CARD_RADIUS = 12
 # настоящий видеопоток Twitch. Два сбоя подряд — переподбор другой стратегии.
 STREAM_WATCH_FIRST_DELAY = 20.0
 STREAM_WATCH_INTERVAL = 60.0
-STREAM_WATCH_RETRY = 15.0
-STREAM_WATCH_FAILS_LIMIT = 2
+STREAM_WATCH_RETRY = 30.0
+STREAM_WATCH_FAILS_LIMIT = 3
 STREAM_RECOVERY_CANDIDATES = 6
 STREAM_WATCH_COOLDOWN = 180.0
 
@@ -271,6 +271,29 @@ def tcp_ping(
     if not results:
         return None
     return max(1, int(round(min(results))))
+
+
+def probe_stream(timeout: float = 4.5, include_deadlock: bool = False) -> bool:
+    """Проверка потока YouTube/Twitch с одной повторной попыткой при медленном сбое.
+
+    Если проверка упала быстро — стратегия действительно не работает.
+    Если запрос «висел» (таймаут) — это часто кратковременный сбой сети или
+    медленный edge-сервер Twitch, поэтому даём второй шанс через секунду.
+    """
+    t0 = time.monotonic()
+    try:
+        if core.youtube_ok(timeout, include_deadlock=include_deadlock):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    if time.monotonic() - t0 < 2.5:
+        return False
+    time.sleep(1.0)
+    try:
+        return bool(core.youtube_ok(timeout, include_deadlock=include_deadlock))
+    except Exception:  # noqa: BLE001
+        return False
+
 
 # ---------------------------------------------------------------- автозапуск
 
@@ -2410,7 +2433,7 @@ class ZapretApp(ctk.CTk):
                     if cancel.is_set():
                         return None
                     t0 = time.perf_counter()
-                    ok = bool(core.youtube_ok(3.2, include_deadlock=deadlock_available))
+                    ok = probe_stream(4.0, deadlock_available)
                     if cancel.is_set():
                         return None
                     ms = int((time.perf_counter() - t0) * 1000) if ok else None
@@ -2544,7 +2567,9 @@ class ZapretApp(ctk.CTk):
             try:
                 # Только поток (YouTube + Twitch), без сайта билдов Deadlock:
                 # его временный таймаут не должен перезапускать обход.
-                ok = bool(core.youtube_ok(3.2, include_deadlock=False))
+                # Таймаут с запасом и одна повторная попытка при медленном
+                # сбое: HLS-плейлист Twitch иногда отвечает 4–6 секунд.
+                ok = probe_stream(4.5, False)
             except Exception:  # noqa: BLE001
                 ok = False
             if self._quitting:
@@ -2597,14 +2622,13 @@ class ZapretApp(ctk.CTk):
         if prev not in self.names:
             return
         order = core.candidate_order(self.cfg, self.names)
-        others = [x for x in order if x != prev][:STREAM_RECOVERY_CANDIDATES]
-        order = others + [prev]
+        order = [x for x in order if x != prev][:STREAM_RECOVERY_CANDIDATES]
         self._cancel = threading.Event()
         cancel = self._cancel
         engine = self.engine
         discord = bool(self.discord_on)
         boost = list(self.boost_domains)
-        total = len(order)
+        total = len(order) + 1
         self._set_busy("stream", "Переподбор…", "Twitch не грузится — проверяю другие стратегии")
         if self._hidden_in_tray:
             self._notify("Twitch перестал грузиться. Подбираю другую стратегию…")
@@ -2612,15 +2636,26 @@ class ZapretApp(ctk.CTk):
 
         def work():
             try:
+                base_ok = bool(core.base_internet_ok(4.0))
+            except Exception:  # noqa: BLE001
+                base_ok = False
+            # Сначала ещё раз проверяем текущую стратегию, не останавливая
+            # winws2: если сбой был кратковременным, остаёмся на ней и не рвём
+            # открытые вкладки Twitch/YouTube.
+            if base_ok and not cancel.is_set():
+                try:
+                    if probe_stream(4.5, False):
+                        return prev
+                except Exception:  # noqa: BLE001
+                    pass
+            if cancel.is_set():
+                return None
+            try:
                 engine.stop()
             except Exception:  # noqa: BLE001
                 pass
             if cancel.is_set():
                 return None
-            try:
-                base_ok = bool(core.base_internet_ok(4.0))
-            except Exception:  # noqa: BLE001
-                base_ok = False
             if not base_ok:
                 return None
             for i, fn in enumerate(order):
@@ -2638,7 +2673,7 @@ class ZapretApp(ctk.CTk):
                     if cancel.is_set():
                         return None
                     t0 = time.perf_counter()
-                    ok = bool(core.youtube_ok(3.2, include_deadlock=False))
+                    ok = probe_stream(4.5, False)
                     if cancel.is_set():
                         return None
                     ms = int((time.perf_counter() - t0) * 1000) if ok else None
@@ -2695,6 +2730,10 @@ class ZapretApp(ctk.CTk):
         self._log(note)
         self._refresh_strategies()
         self._refresh_status_ui()
+        if result == prev and not fallback and self._engine_running():
+            # Текущая стратегия прошла повторную проверку — winws2 не
+            # перезапускали, просто продолжаем работу.
+            return
         if self._hidden_in_tray and result != prev:
             self._notify(f"Twitch снова работает: {core.short_display_name(result)}")
         self._begin_start(prompt=False, kill_official=True)

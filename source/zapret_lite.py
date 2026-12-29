@@ -1228,7 +1228,9 @@ def _twitch_hls_probe(timeout: float = 4.0) -> dict:
     {"ok": bool, "detail": str, "skipped": bool}.
     """
     t0 = time.monotonic()
-    budget = max(4.0, min(5.5, timeout + 1.5))
+    # Twitch usher/edge-серверы периодически отвечают 5–10 секунд, особенно
+    # на пиковой нагрузке. Слишком тесный общий бюджет давал ложные сбои.
+    budget = max(8.0, min(14.0, timeout + 6.0))
     deadline = t0 + budget
 
     def remaining(cap: float) -> float:
@@ -1250,7 +1252,7 @@ def _twitch_hls_probe(timeout: float = 4.0) -> dict:
     gql = _http_post_json(
         TWITCH_GQL_URL,
         {"query": query},
-        timeout=remaining(2.4),
+        timeout=remaining(4.0),
         headers={
             "Client-ID": TWITCH_GQL_CLIENT_ID,
             "Origin": "https://www.twitch.tv",
@@ -1281,18 +1283,18 @@ def _twitch_hls_probe(timeout: float = 4.0) -> dict:
             pool.map(
                 lambda item: (
                     item[0],
-                    http_get(_twitch_master_url(item[0], item[1]), timeout=remaining(2.5), max_bytes=262144),
+                    http_get(_twitch_master_url(item[0], item[1]), timeout=remaining(5.0), max_bytes=262144),
                 ),
                 tokens,
             )
         )
-    live_masters: list[tuple[str, str]] = []
+    live_masters: list[tuple[str, list[str]]] = []
     master_errors: list[tuple[str, dict]] = []
     for channel, res in master_results:
         if res["ok"]:
             urls = _twitch_parse_variant_urls(res["body"].decode("utf-8", "ignore"))
             if urls:
-                live_masters.append((channel, urls[0]))
+                live_masters.append((channel, urls))
         elif res["status"] != 404:
             master_errors.append((channel, res))
     if not live_masters:
@@ -1307,17 +1309,22 @@ def _twitch_hls_probe(timeout: float = 4.0) -> dict:
             }
         return {"ok": True, "detail": "Twitch: нет активных трансляций (проверка потока пропущена)", "skipped": True}
 
-    # 3. Проверяем variant-плейлисты (до трёх живых каналов параллельно).
-    # Именно здесь чаще всего ломается стратегия: TLS-рукопожатие с
-    # *.playlist.ttvnw.net висит по таймауту, хотя сайт и плеер открыты.
-    chosen = live_masters[:3]
-    with ThreadPoolExecutor(max_workers=len(chosen)) as pool:
+    # 3. Проверяем variant-плейлисты (до трёх живых каналов, у каждого —
+    # первые два варианта качества). Именно здесь чаще всего ломается
+    # стратегия: TLS-рукопожатие с *.playlist.ttvnw.net висит по таймауту,
+    # хотя сайт и плеер открыты. Один и тот же канал может отдавать разные
+    # варианты на разные edge-серверы: один висит, другой открывается.
+    chosen: list[tuple[str, str]] = []
+    for channel, urls in live_masters[:3]:
+        for url in urls[:2]:
+            chosen.append((channel, url))
+    with ThreadPoolExecutor(max_workers=max(1, len(chosen))) as pool:
         variant_results = list(
             pool.map(
                 lambda item: (
                     item[0],
                     item[1],
-                    http_get(item[1], timeout=remaining(2.4), max_bytes=262144),
+                    http_get(item[1], timeout=remaining(5.0), max_bytes=262144),
                 ),
                 chosen,
             )
@@ -1349,7 +1356,7 @@ def _twitch_hls_probe(timeout: float = 4.0) -> dict:
                     item[0],
                     http_get(
                         urllib.parse.urljoin(item[1], item[2]),
-                        timeout=remaining(2.4),
+                        timeout=remaining(5.0),
                         max_bytes=4096,
                         headers={"Range": "bytes=0-2047"},
                     ),
@@ -1695,8 +1702,8 @@ class WinwsEngine:
 # ---------------------------------------------------------------------------
 
 AUTOSELECT_PRIORITY = [
-    "general (FAKE TLS AUTO ALT).bat",
     "general (EXP).bat",
+    "general (FAKE TLS AUTO ALT).bat",
     "general (ALT5).bat",
     "general (ALT11).bat",
     "general (ALT4).bat",
