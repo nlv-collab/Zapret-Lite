@@ -1372,7 +1372,7 @@ def _twitch_hls_probe(timeout: float = 4.0) -> dict:
     }
 
 
-def youtube_ok(timeout: float = 4.0) -> bool:
+def youtube_ok(timeout: float = 4.0, include_deadlock: bool = True) -> bool:
     targets = [
         "https://www.youtube.com/generate_204",
         "https://i.ytimg.com/generate_204",
@@ -1382,12 +1382,15 @@ def youtube_ok(timeout: float = 4.0) -> bool:
         # Видео-CDNF: без рабочего googlevideo ролики не воспроизводятся,
         # даже если сайт YouTube и превью открываются.
         "https://redirector.googlevideo.com/generate_204",
-        # Deadlock / Better Builds: некоторые стратегии ломают рукопожатие с сайтом.
-        "https://builds.braydendwyer.com/",
         # Twitch включён всегда: сайт и плеер — быстрая проверка.
         "https://www.twitch.tv/",
         "https://player.twitch.tv/?channel=twitch&parent=localhost",
     ]
+    if include_deadlock:
+        # Deadlock / Better Builds: некоторые стратегии ломают рукопожатие с сайтом.
+        # При фоновой проверке потока сайт билдов не учитываем: его временный
+        # таймаут не должен перезапускать winws2 и рвать воспроизведение.
+        targets.append("https://builds.braydendwyer.com/")
     with ThreadPoolExecutor(max_workers=len(targets)) as pool:
         results = list(pool.map(lambda u: http_ok(u, timeout=timeout), targets))
     if not all(results):

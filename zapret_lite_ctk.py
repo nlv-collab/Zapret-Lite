@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Zapret Lite 1.7.4 — современный минималистичный интерфейс в стиле Windows 11 (CustomTkinter).
+"""Zapret Lite 1.7.5 - современный минималистичный интерфейс в стиле Windows 11 (CustomTkinter).
 
 Рабочая версия: интерфейс связан с реальным движком zapret 2.0.0 (winws2).
   * безрамочное окно со скруглёнными углами, перетаскивание за шапку;
@@ -69,7 +69,7 @@ core = _load_backend()
 
 
 APP_TITLE = "Zapret Lite"
-APP_VERSION = "1.7.4"
+APP_VERSION = "1.7.5"
 WINWS_NAME = "winws2"
 GITHUB_URL = "https://github.com/nlv-collab/Zapret-Lite"
 
@@ -2386,6 +2386,15 @@ class ZapretApp(ctk.CTk):
                 return None
             if not core.base_internet_ok(4.0):
                 raise core.EngineError("Нет доступа в интернет (ya.ru не отвечает).")
+            # Если сам сайт билдов Deadlock сейчас недоступен (обслуживание/сбой),
+            # не считаем это ошибкой стратегии: выбираем по YouTube и Twitch,
+            # иначе при недоступном сайте билдов автоподбор не смог бы запустить обход.
+            try:
+                deadlock_available = bool(core.http_ok("https://builds.braydendwyer.com/", timeout=4.0))
+            except Exception:  # noqa: BLE001
+                deadlock_available = False
+            if not deadlock_available:
+                self._events.put(lambda: self._log("Автоподбор: сайт билдов Deadlock сейчас недоступен — выбираю стратегию по YouTube и Twitch."))
             for i, fn in enumerate(order):
                 if cancel.is_set():
                     return None
@@ -2401,7 +2410,7 @@ class ZapretApp(ctk.CTk):
                     if cancel.is_set():
                         return None
                     t0 = time.perf_counter()
-                    ok = bool(core.youtube_ok(3.2))
+                    ok = bool(core.youtube_ok(3.2, include_deadlock=deadlock_available))
                     if cancel.is_set():
                         return None
                     ms = int((time.perf_counter() - t0) * 1000) if ok else None
@@ -2533,7 +2542,9 @@ class ZapretApp(ctk.CTk):
 
         def probe() -> None:
             try:
-                ok = bool(core.youtube_ok(3.2))
+                # Только поток (YouTube + Twitch), без сайта билдов Deadlock:
+                # его временный таймаут не должен перезапускать обход.
+                ok = bool(core.youtube_ok(3.2, include_deadlock=False))
             except Exception:  # noqa: BLE001
                 ok = False
             if self._quitting:
@@ -2627,7 +2638,7 @@ class ZapretApp(ctk.CTk):
                     if cancel.is_set():
                         return None
                     t0 = time.perf_counter()
-                    ok = bool(core.youtube_ok(3.2))
+                    ok = bool(core.youtube_ok(3.2, include_deadlock=False))
                     if cancel.is_set():
                         return None
                     ms = int((time.perf_counter() - t0) * 1000) if ok else None
