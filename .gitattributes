@@ -4,4 +4,5 @@
 *.exe binary
 *.sys binary
 *.ico binary
-
+source/zapret_base/** -text
+source/files.json text eol=lf

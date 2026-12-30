@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 *.spec
+.venv/
 build/
 dist/
-
+.pytest_cache/

@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """Zapret Lite — небольшой менеджер обхода DPI для zapret 2.0.0 (winws2).
 
 Особенности:
@@ -42,7 +42,7 @@ except Exception:  # noqa: BLE001
     TRAY_AVAILABLE = False
 
 APP_NAME = "Zapret Lite"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.8"
 GITHUB_URL = "https://github.com/nlv-collab/Zapret-Lite"
 DEFAULT_ROOT_NAME = "zapret-discord-youtube-2.0.0"
 BUNDLED_ZAPRET_NAME = "zapret_base"
@@ -653,12 +653,13 @@ def short_display_name(filename: str) -> str:
 
 
 # Разделение командной строки Windows как в CRT.
-_CommandLineToArgvW = ctypes.windll.shell32.CommandLineToArgvW
-_CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
-_CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
-_kernel32 = ctypes.windll.kernel32
-_kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
-_kernel32.LocalFree.restype = wintypes.HLOCAL
+if sys.platform == 'win32':
+    _CommandLineToArgvW = ctypes.windll.shell32.CommandLineToArgvW
+    _CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    _CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+    _kernel32 = ctypes.windll.kernel32
+    _kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+    _kernel32.LocalFree.restype = wintypes.HLOCAL
 
 
 def split_win_args(command_line: str) -> list[str]:
@@ -1220,7 +1221,7 @@ def _twitch_master_url(channel: str, token: dict) -> str:
     )
 
 
-def _twitch_hls_probe(timeout: float = 4.0) -> dict:
+def _twitch_hls_probe(timeout: float = 4.0, channels=None) -> dict:
     """Проверяет реальный поток Twitch: токен → master → variant → сегмент.
 
     Сайт и плеер Twitch могут открываться, даже когда HLS-поток не грузится
@@ -1241,7 +1242,7 @@ def _twitch_hls_probe(timeout: float = 4.0) -> dict:
 
     # 1. Один запрос GraphQL сразу по всем каналам-кандидатам.
     parts = []
-    for i, channel in enumerate(TWITCH_HLS_CHANNELS):
+    for i, channel in enumerate(channels or TWITCH_HLS_CHANNELS):
         name = json.dumps(channel)
         parts.append(
             f"c{i}: streamPlaybackAccessToken(channelName: {name}, "
@@ -1270,12 +1271,12 @@ def _twitch_hls_probe(timeout: float = 4.0) -> dict:
     except Exception:  # noqa: BLE001
         return {"ok": False, "detail": f"Twitch GQL: некорректный ответ · {elapsed_ms()} мс", "skipped": False}
     tokens: list[tuple[str, dict]] = []
-    for i, channel in enumerate(TWITCH_HLS_CHANNELS):
+    for i, channel in enumerate(channels or TWITCH_HLS_CHANNELS):
         tok = data.get(f"c{i}")
         if isinstance(tok, dict) and tok.get("value") and tok.get("signature"):
             tokens.append((channel, tok))
     if not tokens:
-        return {"ok": True, "detail": "Twitch: нет данных о трансляциях (проверка потока пропущена)", "skipped": True}
+        return {"ok": False, "detail": "Twitch: нет данных о трансляциях (проверка потока пропущена)", "skipped": True}
 
     # 2. Параллельно запрашиваем master-плейлисты: 404 = канал не в эфире.
     with ThreadPoolExecutor(max_workers=min(16, len(tokens))) as pool:
@@ -1300,14 +1301,14 @@ def _twitch_hls_probe(timeout: float = 4.0) -> dict:
     if not live_masters:
         # Каналы не в эфире — проверка потока невозможна, стратегию не штрафуем.
         # Ошибки сети/TLS у usher считаем проблемой стратегии.
-        if master_errors and not any(res["status"] == 404 for _ch, res in master_results):
+        if master_errors:
             ch, res = master_errors[0]
             return {
                 "ok": False,
                 "detail": f"Twitch usher ({ch}): {res['error'] or 'HTTP ' + str(res['status'])} · {elapsed_ms()} мс",
                 "skipped": False,
             }
-        return {"ok": True, "detail": "Twitch: нет активных трансляций (проверка потока пропущена)", "skipped": True}
+        return {"ok": False, "detail": "Twitch: нет активных трансляций (проверка потока пропущена)", "skipped": True}
 
     # 3. Проверяем variant-плейлисты (до трёх живых каналов, у каждого —
     # первые два варианта качества). Именно здесь чаще всего ломается
@@ -1536,32 +1537,13 @@ def official_manager_running() -> bool:
 
 
 def stop_official_manager() -> None:
-    for image in ("ZapretManager.exe", "ZapretManagerRS.exe"):
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/IM", image, "/T"],
-                capture_output=True,
-                timeout=8,
-                creationflags=CREATE_NO_WINDOW,
-            )
-        except Exception:
-            pass
-    time.sleep(0.5)
-    kill_external_winws()
+    if official_manager_running():
+        raise EngineError("Закройте другой менеджер вручную.")
 
 
 def kill_external_winws() -> None:
-    for image in ("winws2.exe", "winws.exe"):
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/IM", image, "/T"],
-                capture_output=True,
-                timeout=8,
-                creationflags=CREATE_NO_WINDOW,
-            )
-        except Exception:
-            pass
-    time.sleep(0.15)
+    """Legacy call: never terminate processes owned by other programs."""
+    return
 
 
 def read_tail(path: Path, limit: int = 800) -> str:
@@ -1602,25 +1584,18 @@ class WinwsEngine:
     def stop(self) -> None:
         with self._lock:
             proc = self.proc
-            self.proc = None
-            self.current_strategy = None
-            self.current_discord = None
             if proc is not None and proc.poll() is None:
                 try:
                     proc.terminate()
-                except Exception:
-                    pass
-                try:
-                    proc.wait(timeout=1.5)
-                except Exception:
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=1.5)
-                    except Exception:
-                        pass
-            # Добиваем возможные оставшиеся процессы winws2 этого zapret.
-            if proc is not None:
-                kill_external_winws()
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except OSError:
+                    if proc.poll() is None:
+                        raise
+            self.proc = None
+            self.current_strategy = self.current_discord = None
             self._close_log()
 
     def start(
@@ -1634,9 +1609,8 @@ class WinwsEngine:
                 raise EngineError(f"Не найден {self.exe}")
             if self.proc is not None or self.current_strategy is not None:
                 self.stop()
-            else:
-                # Убираем осиротевший winws2 от предыдущего запуска/менеджера.
-                kill_external_winws()
+            if _tasklist_has(["winws2.exe", "winws.exe"]):
+                raise EngineError("Уже работает другой winws. Закройте его вручную.")
             args = build_runtime_args(
                 strategy_filename,
                 self.root,
