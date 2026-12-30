@@ -106,8 +106,8 @@ def main():
     manager=Controller(root)
     webview.settings['ALLOW_FILE_URLS']=False
     html=page()
-    window=webview.create_window('Zapret Lite • Smooth '+APP_VERSION,html=html,js_api=Bridge(),width=990,height=810,
-                                 min_size=(640,620),background_color='#F3F5FA',text_select=True)
+    window=webview.create_window('Zapret Lite • Smooth '+APP_VERSION,html=html,js_api=Bridge(),width=920,height=700,
+                                 min_size=(640,560),background_color='#F9FAFB',text_select=True)
     window.events.minimized += on_minimized
     tray=None
     def auto_check():
