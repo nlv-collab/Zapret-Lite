@@ -3,7 +3,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
-<title>Zapret Lite · Smooth 1.7.9</title>
+<title>Zapret Lite · Smooth 1.7.10</title>
 <style>
 *{box-sizing:border-box}
 :root{color-scheme:light;--surface:#ffffffd9;--soft:#ecf0f7;--base:#f3f5fa;--ink:#131d32;--muted:#586880;--line:#77879a26;--blue:#1262d9;--tint:#d9ebff;--slider:#fff;--green:#087956;--bg1:#dbeaff;--bg2:#d5f4ec;--spring:cubic-bezier(.22,1.22,.35,1)}
@@ -30,6 +30,9 @@ button:disabled{opacity:.52;cursor:default}
 button:focus-visible,textarea:focus-visible{outline:3px solid #228eff;outline-offset:3px}
 .glass,article{background:var(--surface);backdrop-filter:blur(24px) saturate(155%);border:1px solid var(--line);box-shadow:0 5px 20px #1e395706,inset 0 1px #ffffff18}
 .square{display:grid;place-items:center;width:40px;height:40px;padding:0}
+.icon-button{display:grid;place-items:center;width:36px;height:36px;padding:0;border-radius:50%;background:transparent;color:var(--ink);opacity:.78;box-shadow:none;transition:background .2s,opacity .2s,transform .3s var(--spring)}
+.icon-button:hover:enabled{background:var(--soft);opacity:1;filter:none;transform:none}
+.icon-button:active:enabled{transform:scale(.94);transition-duration:.09s}
 .tabs,.segment{position:relative;display:grid;grid-template-columns:repeat(4,1fr);padding:4px;border-radius:17px}
 .tabs{margin-bottom:20px}
 .segment{background:var(--soft);margin-top:16px}
@@ -86,7 +89,7 @@ textarea{background:var(--soft);border:1px solid var(--line);border-radius:15px;
 </style>
 <body><main>
 <header><div class="brand"><div class="logo"><svg width="26" height="26" viewBox="0 0 26 26"><path d="M3 16 15 3l-2 8h10L10 24l3-9Z" fill="white"/></svg></div>Zapret Lite <span class="badge">Smooth</span></div>
-<div class="row"><button id="theme" class="square glass" aria-label="Сменить тему" title="Сменить тему"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18Z" fill="currentColor"/></svg></button><button id="hide" class="square glass" aria-label="В трей" title="В трей"><svg width="20" height="20"><path d="M3 10h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button></div></header>
+<div class="row"><button id="theme" class="icon-button" aria-label="Сменить тему" title="Сменить тему"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18Z" fill="currentColor"/></svg></button></div></header>
 <div id="demoInfo">Интерактивный пример · Данные условные. Управление сетью отключено.</div>
 <nav id="tabs" class="tabs glass"><button>Главная</button><button>Стратегии</button><button>Журнал</button><button>Настройки</button></nav>
 <section class="on">
@@ -108,7 +111,7 @@ textarea{background:var(--soft);border:1px solid var(--line);border-radius:15px;
 <article><h2>Дополнительные домены</h2><small>По одному адресу на строке. Изменения доступны после остановки.</small>
 <textarea rows="3" spellcheck="false" aria-label="Домены" id="boost" placeholder="example.org"></textarea>
 <div class="spread"><button id="save" class="primary">Сохранить</button><button id="folder">Папка стратегий</button><button id="reset">Встроенные</button></div><small id="path" style="overflow-wrap:anywhere"></small></article>
-<article><div class="spread"><div><h2>Zapret Lite Smooth</h2><small>1.7.9 · winws2 / zapret 2.0.0</small></div><button id="release">Проверить версию на GitHub</button></div><small id="version"></small><button class="link" id="rollback">Вернуть предыдущие настройки</button></article></section>
+<article><div class="spread"><div><h2>Zapret Lite Smooth</h2><small>1.7.10 · winws2 / zapret 2.0.0</small></div><button id="release">Проверить версию на GitHub</button></div><small id="version"></small><button class="link" id="rollback">Вернуть предыдущие настройки</button></article></section>
 </main><div id="toast" role="status" hidden></div>
 <script>
 'use strict';
@@ -198,7 +201,7 @@ async function send(key,v){
   if(msg)$('version').textContent=msg;
   return
  }
- if(key==='hide'||key==='release'||key==='folder')return toast('Доступно в приложении Windows');
+ if(key==='release'||key==='folder')return toast('Доступно в приложении Windows');
  if(key==='stop'){s.running='';s.results={}}
  else if(key==='start'||key==='auto'){s.running=key==='auto'?'EXP':v;s.cfg.choice=s.running;s.results=sample().results}
  else if(key==='check'){s.results=sample().results;toast('Демонстрационные данные')}
@@ -209,7 +212,7 @@ async function send(key,v){
  }catch(e){toast('Команда не выполнена')}
 }
 $('action').onclick=$('power').onclick=()=>{if(s)send(s.busy?'cancel':s.running?'stop':'start',s.cfg.choice)};
-for(const id of ['auto','check','hide'])$(id).onclick=()=>send(id);
+for(const id of ['auto','check'])$(id).onclick=()=>send(id);
 $('release').onclick=()=>{if(!s)return;if(!demo)$('version').textContent='Проверяю версию…';send('release')};
 $('theme').onclick=()=>s&&send('theme',s.cfg.theme==='light'?'dark':'light');
 $('profiles').onclick=()=>tab(1);

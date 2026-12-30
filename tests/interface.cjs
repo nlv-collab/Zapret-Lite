@@ -1,4 +1,4 @@
-const assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('node:fs');
+﻿const assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('node:fs');
 const html=fs.readFileSync(require('node:path').join(__dirname,'..','interface.html'),'utf8');
 const ids={},sections=[];
 function element(){
@@ -16,13 +16,15 @@ const context=vm.createContext({document:doc,window:{scrollTo(){},addEventListen
 vm.runInContext(js,context);
 const click=key=>ids[key].onclick();
 assert.equal(ids.services.children.length,4);
-assert.equal(ids.headline.textContent,'Движок запущен');
+assert.equal(ids.hide,undefined);
+assert.ok(ids.theme);
+assert.equal(ids.headline.textContent,'╨Ф╨▓╨╕╨╢╨╛╨║ ╨╖╨░╨┐╤Г╤Й╨╡╨╜');
 assert.equal(ids.swgame,undefined);
 assert.ok(ids.swinstagram);
 assert.ok(ids.quick.children.some(r=>r.children.includes(ids.swinstagram)));
 assert.ok(!ids.prefs.children.some(r=>r.children.includes(ids.swinstagram)));
 assert.ok(ids.quick.children.some(r=>r.children.includes(ids.swdiscord)));
-click('action');assert.equal(ids.headline.textContent,'Остановлено');
+click('action');assert.equal(ids.headline.textContent,'╨Ю╤Б╤В╨░╨╜╨╛╨▓╨╗╨╡╨╜╨╛');
 click('swdiscord');assert.equal(ids.swdiscord['aria-checked'],true);
 click('swinstagram');assert.equal(ids.swinstagram['aria-checked'],true);
 click('theme');click('swmotion');
@@ -36,8 +38,8 @@ const state=vm.runInContext('s',context);
 state.running='ALT5';state.unverified='ALT5';
 const render=vm.runInContext('render',context);
 render(true);
-assert.equal(ids.headline.textContent,'Запущено, проверка неполная');
-assert.equal(ids.kicker.textContent,'Zapret · не подтверждён');
+assert.equal(ids.headline.textContent,'╨Ч╨░╨┐╤Г╤Й╨╡╨╜╨╛, ╨┐╤А╨╛╨▓╨╡╤А╨║╨░ ╨╜╨╡╨┐╨╛╨╗╨╜╨░╤П');
+assert.equal(ids.kicker.textContent,'Zapret ┬╖ ╨╜╨╡ ╨┐╨╛╨┤╤В╨▓╨╡╤А╨╢╨┤╤С╨╜');
 state.unverified='';state.running='';
 doc.documentElement.dataset.demo='no';
 let sent;

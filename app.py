@@ -67,10 +67,6 @@ class Bridge:
         if key=='release':
             manager.request_release_check()
             return ''
-        if key=='hide':
-            if tray: hide_when_tray_ready()
-            else: window.minimize()
-            return ''
         if key=='folder':
             if value:
                 import webview

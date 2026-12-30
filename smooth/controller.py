@@ -7,7 +7,7 @@ from pathlib import Path
 from source import zapret_lite as core
 from . import monitor as mon, storage, startup, updates
 
-APP_VERSION='1.7.9'
+APP_VERSION='1.7.10'
 HISTORY_SAVE_INTERVAL=30.0
 DEFAULTS=dict(mode='stable', theme='light', motion=True, updates=False, discord=False,
               instagram=False, boost=[], last='', choice='', custom='')
