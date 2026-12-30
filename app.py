@@ -77,9 +77,8 @@ def hide_when_tray_ready(timeout=4.0):
             icon=tray
             if icon is not None and getattr(icon,'visible',False):
                 try:
+                    window.restore()
                     window.hide()
-                    try: window.restore()
-                    except Exception: pass
                     return
                 except Exception:
                     return
