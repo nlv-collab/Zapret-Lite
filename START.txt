@@ -1,7 +1,7 @@
-﻿Zapret Lite Smooth 1.7.11 · Windows 11 x64
+﻿Zapret Lite Smooth 1.7.12 · Windows 11 x64
 =========================================
 
-1. Распакуйте весь архив Zapret-Smooth-1.7.11.zip в отдельную папку.
+1. Распакуйте весь архив Zapret-Smooth-1.7.12.zip в отдельную папку.
    Не отделяйте ZapretSmooth.exe от папки _internal.
 2. Закройте старый Zapret Lite (включая трей) и отключите его автозапуск.
 3. Запустите ZapretSmooth.exe. Нужны права администратора.

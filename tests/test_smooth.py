@@ -232,6 +232,12 @@ class EngineTests(unittest.TestCase):
             key,value=self.c.q.get(timeout=2)
         self.assertEqual((key,value),('_release','Релиз · v1.7.8'))
         check.assert_called_once_with(force=True)
+    def test_clear_logs_keeps_files(self):
+        self.c.log('Тестовая запись')
+        self.assertTrue(self.c.logs)
+        self.c.command('clear_logs',None)
+        self.assertEqual(self.c.logs,[])
+        self.assertTrue((core.LOG_DIR/'smooth.log').exists())
     def test_close_through_worker(self):
         import threading
         other=Controller(ROOT,Fake())

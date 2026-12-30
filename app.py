@@ -67,6 +67,9 @@ class Bridge:
         if key=='release':
             manager.request_release_check()
             return ''
+        if key=='clear':
+            manager.submit('clear_logs')
+            return ''
         if key=='folder':
             if value:
                 import webview

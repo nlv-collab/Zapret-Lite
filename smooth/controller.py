@@ -7,7 +7,7 @@ from pathlib import Path
 from source import zapret_lite as core
 from . import monitor as mon, storage, startup, updates
 
-APP_VERSION='1.7.11'
+APP_VERSION='1.7.12'
 HISTORY_SAVE_INTERVAL=30.0
 DEFAULTS=dict(mode='stable', theme='light', motion=True, updates=False, discord=False,
               instagram=False, boost=[], last='', choice='', custom='')
@@ -257,6 +257,9 @@ class Controller:
     def command(self,k,v):
         if k=='_release':
             self.release=v
+            return
+        if k=='clear_logs':
+            self.logs=[]
             return
         if k=='rollback' and not self.running:
             prev=storage.read(core.CONFIG_PATH.with_suffix('.bak'),{})

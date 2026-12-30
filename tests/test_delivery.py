@@ -21,6 +21,9 @@ class Delivery(unittest.TestCase):
             manager.submit.assert_called_once_with('check',None)
             app.Bridge().send(app.TOKEN,'release')
             manager.request_release_check.assert_called_once_with()
+            manager.reset_mock()
+            app.Bridge().send(app.TOKEN,'clear')
+            manager.submit.assert_called_once_with('clear_logs')
         with self.assertRaises(ValueError):
             app.Bridge().send(app.TOKEN,'game',True)
     def test_updates(self):
@@ -31,7 +34,7 @@ class Delivery(unittest.TestCase):
             self.assertIn('ядро',updates.check())
             self.assertEqual(get.call_count,2)
     def test_updates_latest(self):
-        with tempfile.TemporaryDirectory() as folder,patch.object(updates,'get',return_value={'tag_name':'v1.7.11'}) as get:
+        with tempfile.TemporaryDirectory() as folder,patch.object(updates,'get',return_value={'tag_name':'v1.7.12'}) as get:
             storage.init(Path(folder))
             self.assertIn('последняя версия',updates.check())
             self.assertEqual(get.call_count,1)
