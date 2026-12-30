@@ -1,5 +1,6 @@
 import unittest
 from unittest.mock import patch,Mock
+from types import SimpleNamespace
 import tempfile
 from pathlib import Path
 import app
@@ -34,7 +35,7 @@ class Delivery(unittest.TestCase):
             self.assertIn('ядро',updates.check())
             self.assertEqual(get.call_count,2)
     def test_updates_latest(self):
-        with tempfile.TemporaryDirectory() as folder,patch.object(updates,'get',return_value={'tag_name':'v1.7.14'}) as get:
+        with tempfile.TemporaryDirectory() as folder,patch.object(updates,'get',return_value={'tag_name':'v1.7.15'}) as get:
             storage.init(Path(folder))
             self.assertIn('последняя версия',updates.check())
             self.assertEqual(get.call_count,1)
@@ -50,6 +51,26 @@ class Delivery(unittest.TestCase):
             self.assertEqual(app.load_window_state(),(700,760))
             self.assertEqual(app.save_window_state(100,100),(560,520))
             self.assertEqual(app.save_window_state(5000,5000),(1880,1000))
+    def test_show_from_tray_restores_offscreen_window(self):
+        calls=[]
+        class FakeWindow:
+            x=-32000; y=-32000; on_top=False
+            def restore(self): calls.append('restore')
+            def show(self): calls.append('show')
+            def resize(self,w,h): calls.append(('resize',w,h))
+            def move(self,x,y): calls.append(('move',x,y))
+            def __setattr__(self,k,v):
+                if k=='on_top': calls.append(('on_top',v))
+                object.__setattr__(self,k,v)
+        fake=FakeWindow()
+        with tempfile.TemporaryDirectory() as folder,patch.object(app,'DATA',Path(folder)),patch.object(app,'screen_work_area',return_value=(1920,1080)),patch.object(app,'window',fake),patch.object(app,'manager',SimpleNamespace(closed=SimpleNamespace(is_set=lambda:False))):
+            app.save_window_state(640,700)
+            app.show_from_tray()
+        self.assertEqual(calls[:2],['restore','show'])
+        self.assertIn(('resize',640,700),calls)
+        self.assertIn(('move',80,80),calls)
+        self.assertIn(('on_top',True),calls)
+        self.assertIn(('on_top',False),calls)
     def test_asset_change(self):
         with tempfile.TemporaryDirectory() as folder:
             d=Path(folder)

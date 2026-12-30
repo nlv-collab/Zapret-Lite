@@ -75,6 +75,8 @@ def hide_when_tray_ready(timeout=4.0):
             if icon is not None and getattr(icon,'visible',False):
                 try:
                     window.hide()
+                    try: window.restore()
+                    except Exception: pass
                     return
                 except Exception:
                     return
@@ -88,10 +90,27 @@ def hide_when_tray_ready(timeout=4.0):
 
 def show_from_tray():
     """Возвращает окно из трея, в том числе если оно было свёрнуто."""
+    if manager.closed.is_set(): return
     try: window.restore()
     except Exception: pass
     try: window.show()
     except Exception: pass
+    work_w,work_h=screen_work_area()
+    try:
+        x,y=window.x,window.y
+        if x<0 or y<0 or x+120>work_w or y+80>work_h:
+            w,h=load_window_state()
+            try: window.resize(w,h)
+            except Exception: pass
+            try: window.move(80,80)
+            except Exception: pass
+    except Exception:
+        pass
+    try:
+        window.on_top=True
+        window.on_top=False
+    except Exception:
+        pass
 
 
 def on_minimized():
