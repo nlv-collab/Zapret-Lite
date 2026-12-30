@@ -3,7 +3,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
-<title>Zapret Lite · Smooth 1.7.12</title>
+<title>Zapret Lite · Smooth 1.7.13</title>
 <style>
 *{box-sizing:border-box}
 :root{color-scheme:light;--bg-app:#F9FAFB;--bg-card:#FFFFFF;--bg-soft:#F3F4F6;--bg-soft-hover:#E5E7EB;--border-subtle:#E5E7EB;--border-strong:#D1D5DB;--text-primary:#111827;--text-secondary:#6B7280;--accent:#2563EB;--accent-hover:#1D4ED8;--accent-soft:rgba(37,99,235,.08);--on-accent:#FFFFFF;--green:#059669;--green-soft:rgba(5,150,105,.10);--red:#DC2626;--red-soft:rgba(220,38,38,.10);--amber:#D97706;--amber-soft:rgba(217,119,6,.10);--tab-active:rgba(17,24,39,.06);--switch-knob:#FFFFFF;--spring:cubic-bezier(.22,1,.36,1)}
@@ -62,9 +62,9 @@ section.on{display:block;animation:open .22s ease-out}
 .grid > article{margin-bottom:0}
 .services-card{height:100%;display:flex;flex-direction:column}
 #services{flex:1;display:flex;flex-direction:column}
-.stack{display:flex;flex-direction:column;gap:12px;min-width:0}
+.stack{display:flex;flex-direction:column;gap:0;min-width:0;height:100%}
 .stack article{margin-bottom:0}
-.strategy-card{flex:1}
+.strategy-card{flex:1;height:100%}
 .spread{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .card-head{margin-bottom:8px}
 .line{display:flex;gap:10px;align-items:center;min-height:40px;border-bottom:1px solid var(--border-subtle);padding:8px 0}
@@ -80,8 +80,6 @@ section.on{display:block;animation:open .22s ease-out}
 .switch:after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--switch-knob);transition:transform .24s var(--spring)}
 .switch[aria-checked=true]{background:var(--accent)}
 .switch[aria-checked=true]:after{transform:translateX(16px)}
-#quick .line{min-height:40px}
-.quick-card{padding:12px 16px}
 #activeName{font-size:20px;font-weight:650;letter-spacing:-.4px;margin:4px 0 2px;overflow-wrap:anywhere}
 #score{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;margin-top:3px}
 .mode-row{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle)}
@@ -107,26 +105,34 @@ section.on{display:block;animation:open .22s ease-out}
 #logFilter{width:180px;padding:7px 10px;border-radius:8px;border:1px solid var(--border-subtle);background:var(--bg-soft);color:var(--text-primary);font-size:12px;line-height:1.25}
 #logFilter::placeholder{color:var(--text-secondary)}
 #logFilter::-webkit-search-cancel-button{cursor:pointer}
-#journal{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.75 "JetBrains Mono",Consolas,"SFMono-Regular",monospace;max-height:400px;overflow:auto;margin-top:10px;padding:12px 14px;border-radius:8px;background:var(--bg-soft);border:1px solid var(--border-subtle);color:var(--text-primary)}
+.log-card{display:flex;flex-direction:column;min-height:calc(100vh - 112px);min-height:calc(100dvh - 112px);margin-bottom:0}
+#journal{flex:1;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 "JetBrains Mono","Cascadia Code",Consolas,"SFMono-Regular",monospace;max-height:none;min-height:260px;overflow:auto;margin-top:10px;padding:10px 12px;border-radius:8px;background:var(--bg-soft);border:1px solid var(--border-subtle);color:var(--text-primary)}
+.log-line{padding:1px 6px;border-radius:4px;min-height:1.5em}
+.log-line.error{background:var(--red-soft);color:var(--red)}
+.log-line.warn{background:var(--amber-soft);color:var(--amber)}
+.log-line.ok{background:var(--green-soft);color:var(--green)}
 #journal::-webkit-scrollbar{width:8px;height:8px}
 #journal::-webkit-scrollbar-track{background:transparent}
 #journal::-webkit-scrollbar-thumb{background:var(--border-strong);border-radius:8px}
 #journal::-webkit-scrollbar-thumb:hover{background:var(--text-secondary)}
-textarea{background:var(--bg-soft);border:1px solid var(--border-subtle);border-radius:8px;width:100%;margin:10px 0;padding:10px 12px;resize:vertical;font-size:13px;line-height:1.5}
+textarea{background:var(--bg-soft);border:1px solid var(--border-subtle);border-radius:8px;width:100%;margin:8px 0;padding:8px 10px;resize:vertical;font-size:13px;line-height:1.5;min-height:64px}
 textarea::placeholder{color:var(--text-secondary)}
 .panel{padding:12px;border-radius:8px;background:var(--bg-soft);margin-top:12px}
-.settings-group h2{margin-bottom:6px}
+.settings-group{padding:12px 14px;margin-bottom:8px}
+.settings-group h2{margin-bottom:4px}
+.settings-group .line{min-height:36px;padding:6px 0}
 .settings-group #prefsMain .line:last-child,.settings-group #prefsNet .line:last-child,.settings-group #prefs .line:last-child{padding-bottom:0}
-.subblock{margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle)}
+.subblock{margin-top:8px;padding-top:8px;border-top:1px solid var(--border-subtle)}
 .subblock h3{margin-bottom:2px}
-.row-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:2px}
+.row-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:0}
+.program-card{padding:12px 14px;margin-bottom:0}
 .program-card #version{color:var(--text-secondary)}
-.program-card #rollback{margin-top:8px}
+.program-card #rollback{margin-top:4px}
 #toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);border-radius:8px;padding:9px 14px;color:var(--bg-card);background:var(--text-primary);border:1px solid var(--border-subtle);box-shadow:none;max-width:90%;width:max-content;font-size:13px;z-index:3}
 .reduce *, .reduce *:before,.reduce *:after{animation:none!important;transition:none!important}
 @media(prefers-reduced-motion:reduce){*,*:after,*:before{animation:none!important;transition:none!important}}
-@media(max-width:760px){.grid{grid-template-columns:1fr}.stack{gap:12px}.brand .badge{display:none}.tabs button{padding:6px 7px;font-size:12px}#logFilter{width:150px}}
-@media(max-width:600px){main{width:min(96%,920px)}.topbar{gap:6px}.brand{font-size:13px}.brand .badge{display:none}.logo{width:22px;height:22px}.hero{flex-wrap:wrap;padding:12px 14px}.hero .controls{width:100%;margin-left:0}.hero .controls button{flex:1}article{padding:14px;border-radius:10px}.mode-row{align-items:flex-start;flex-direction:column;gap:8px}.segment{align-self:flex-start}.line{gap:8px}.log-tools{width:100%}#logFilter{flex:1;min-width:120px}}
+@media(max-width:720px){.grid{grid-template-columns:1fr}.stack{height:auto}.services-card{height:auto}.brand .badge{display:none}.tabs button{padding:6px 7px;font-size:12px}#logFilter{width:150px}}
+@media(max-width:600px){main{width:min(96%,920px)}.topbar{grid-template-columns:auto 1fr auto;gap:6px}.brand{font-size:13px}.brand-name,.brand .badge{display:none}.logo{width:22px;height:22px}.tabs{justify-content:center}.hero{flex-wrap:wrap;padding:12px 14px}.hero .controls{width:100%;margin-left:0}.hero .controls button{flex:1}article{padding:14px;border-radius:10px}.mode-row{align-items:flex-start;flex-direction:column;gap:8px}.segment{align-self:flex-start}.line{gap:8px}.log-tools{width:100%}#logFilter{flex:1;min-width:120px}}
 </style>
 <body><main>
 <header class="topbar"><div class="brand"><div class="logo"><svg width="16" height="16" viewBox="0 0 26 26"><path d="M3 16 15 3l-2 8h10L10 24l3-9Z" fill="white"/></svg></div><span class="brand-name">Zapret Lite</span><span class="badge">Smooth</span></div>
@@ -142,7 +148,7 @@ textarea::placeholder{color:var(--text-secondary)}
 <div class="grid"><article class="services-card"><div class="spread card-head"><h2>Сервисы</h2><button class="link" id="check">Проверить</button></div><div id="services"></div></article>
 <div class="stack"><article class="strategy-card"><div class="spread card-head"><h2>Стратегия</h2><button class="link" id="profiles">Выбрать ›</button></div><div id="activeName"></div><small id="score"></small>
 <div class="mode-row"><span class="mode-label">Режим</span><div id="modes" class="segment"><button>Стабильный</button><button>Авто</button><button>Ручной</button></div></div><p id="desc"></p></article>
-<article class="quick-card"><div id="quick"></div></article></div></div>
+</div></div>
 </section>
 <section><article class="card"><div class="spread card-head"><h2>Стратегии</h2><button id="period">За 7 дней</button></div>
 <p class="small">Доля успешных проверок по каждому сервису. Пропущенные тесты исключены. В скобках указано число проверок.</p><div id="list"></div></article></section>
@@ -154,7 +160,7 @@ textarea::placeholder{color:var(--text-secondary)}
 <textarea rows="3" spellcheck="false" aria-label="Домены" id="boost" placeholder="example.org"></textarea>
 <div class="row-actions"><button id="save" class="primary">Сохранить</button><button id="folder">Папка стратегий</button><button id="reset">Встроенные</button></div><small id="path" style="overflow-wrap:anywhere"></small></div></article>
 <article class="card settings-group"><h2>Система</h2><div id="prefs"></div></article>
-<article class="card program-card"><div class="spread"><div><h2>Zapret Lite Smooth</h2><small>1.7.12 · winws2 / zapret 2.0.0</small></div><button id="release">Проверить версию на GitHub</button></div><small id="version"></small><button class="link" id="rollback">Вернуть предыдущие настройки</button></article></section>
+<article class="card program-card"><div class="spread"><div><h2>Zapret Lite Smooth</h2><small>1.7.13 · winws2 / zapret 2.0.0</small></div><button id="release">Проверить версию на GitHub</button></div><small id="version"></small><button class="link" id="rollback">Вернуть предыдущие настройки</button></article></section>
 </main><div id="toast" role="status" hidden></div>
 <script>
 'use strict';
@@ -165,14 +171,12 @@ const tips=['Смена после пяти сбоев одного сервис
 const info={
  discord:['Discord','Изменяется при остановке'],
  motion:['Плавные переходы','Анимация панелей и переключателей'],
- instagram:['Проверять Instagram','Только диагностика доступности сайта'],
  updates:['Проверять версии при запуске','GitHub · раз в сутки, без установки'],
  startup:['Автозапуск с Windows','Задача входа с правами администратора']
 };
 const icons={
  YouTube:['#f03242','<rect x="2" y="5" width="20" height="14" rx="4" fill="white"/><path d="M10 9v6l5-3Z" fill="#f03242"/>'],
  Twitch:['#8545ee','<path d="M4 3h16v12l-4 4h-5l-4 3v-3H4ZM9 8v5m6-5v5" fill="none" stroke="white" stroke-width="2"/>'],
- Instagram:['#d9468f','<g stroke="white" fill="none" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.8" r=".4"/></g>'],
  Discord:['#5965ed','<path d="M5 6q7-3 14 0l3 11-5 2-1-2q-4 1-8 0l-1 2-5-2Z" fill="white"/><g fill="#5965ed"><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/></g>']
 };
 let s,period='week',last='',timer,edit=false;
@@ -189,7 +193,7 @@ for(const [key,[title,hint]] of Object.entries(info)){
  b.onclick=()=>{if(!s)return;const next=!flag(key);if(key==='startup'&&!demo&&!confirm('Изменить задачу автозапуска Zapret Lite Smooth с правами администратора?'))return;send(key,next)};
  r.append(col,b);
  if(key==='discord'){toggleSwitches.discord=b;continue}
- $(key==='instagram'?'quick':key==='motion'?'prefsMain':key==='updates'?'prefsNet':'prefs').append(r);
+ $(key==='motion'?'prefsMain':key==='updates'?'prefsNet':'prefs').append(r);
 }
 const flag=k=>k==='startup'?s.autostart:s.cfg[k];
 function metricText(p,span,key){
@@ -202,6 +206,18 @@ function appendMetrics(box,p,span){
  for(const key of ['YouTube','Twitch']){const m=metricText(p,span,key);box.append(el('span','metric '+m.cls,m.text))}
 }
 function ratio(p,span){return ['YouTube','Twitch'].map(key=>metricText(p,span,key).text).join('   ·   ')}
+function visibleLogs(){
+ const query=($('logFilter')?.value||'').trim().toLowerCase();
+ const logs=s?s.logs:[];
+ return query?logs.filter(x=>String(x).toLowerCase().includes(query)):logs
+}
+function logClass(line){
+ const text=String(line);
+ if(/Ошибка|FAIL|не удалось|не работает|сбой/i.test(text))return 'error';
+ if(/WARN|неизвестно|unknown|не подтверждён|проверка неполная|предупрежд/i.test(text))return 'warn';
+ if(/\bok\b|Доступен|успех|Запуск|Оставлен|работает|восстановлен/i.test(text))return 'ok';
+ return ''
+}
 function render(force=false){
  if(s.release&&$('version').dataset.shown!==s.release){$('version').textContent=s.release;$('version').dataset.shown=s.release}
  const hash=JSON.stringify(s)+period;if(hash===last&&!force)return;last=hash;
@@ -225,7 +241,7 @@ function render(force=false){
  for(const [key,[bg,svg]] of Object.entries(icons)){
    const r=el('div','line'),icon=el('div','ic'),col=el('div','grow',key),result=s.results[key];
    icon.style.background=bg;icon.innerHTML='<svg viewBox="0 0 24 24">'+svg+'</svg>';
-   const off=key==='Discord'&&!c.discord||key==='Instagram'&&!c.instagram;
+   const off=key==='Discord'&&!c.discord;
    const state=off?'off':result?.status||'wait';
    const text=({off:'Выкл.',wait:'Нет данных',ok:'Доступен',fail:'Сбой',unknown:'Неясно'})[state];
    if(result&&!off){
@@ -248,9 +264,7 @@ function render(force=false){
    b.disabled=busy||isActive;b.onclick=()=>send('start',p.id);
    r.append(col,b);$('list').append(r)
  }
- const query=($('logFilter')?.value||'').trim().toLowerCase();
- const lines=query?s.logs.filter(x=>String(x).toLowerCase().includes(query)):s.logs;
- $('journal').textContent=lines.join('\n');
+ const journal=$('journal');journal.replaceChildren(...visibleLogs().map(line=>el('div','log-line '+logClass(line),line)));
 }
 function sample(){
  const profiles=['EXP','FAKE TLS AUTO ALT','ALT5','ALT11'].map((id,i)=>({name:id,id,week:{YouTube:[40-i,40],Twitch:[35-i,36]},day:{YouTube:[8-i,8],Twitch:[9-i,10]}}));
@@ -287,7 +301,7 @@ $('folder').onclick=()=>{if(demo||confirm('Используйте только �
 $('rollback').onclick=()=>{if(demo)return toast('Доступно в приложении Windows');if(confirm('Вернуть предыдущую копию настроек? Статистика и автозапуск останутся без изменений.')){edit=false;send('rollback')}};
 $('reset').onclick=()=>{if(demo||confirm('Вернуться к встроенным стратегиям и сбросить их статистику?'))send('folder',false)};
 $('period').onclick=()=>{period=period==='day'?'week':'day';$('period').textContent=period==='day'?'За сутки':'За 7 дней';if(s)render()};
-$('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('journal').textContent);toast('Скопировано')}catch{const sel=getSelection();sel.selectAllChildren($('journal'));toast(document.execCommand('copy')?'Скопировано':'Нажмите Ctrl+C')}};
+$('copy').onclick=async()=>{const text=visibleLogs().join('\n');try{await navigator.clipboard.writeText(text);toast('Скопировано')}catch{const sel=getSelection();sel.selectAllChildren($('journal'));toast(document.execCommand('copy')?'Скопировано':'Нажмите Ctrl+C')}};
 async function poll(){
  try{
   const fresh=await window.pywebview.api.state(token);
