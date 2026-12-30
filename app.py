@@ -18,6 +18,9 @@ DEFAULT_WINDOW_HEIGHT=700
 MIN_WINDOW_WIDTH=560
 MIN_WINDOW_HEIGHT=520
 WINDOW_STATE_FILE='window.json'
+window=None
+manager=None
+tray=None
 
 
 class _WorkRect(ctypes.Structure):
