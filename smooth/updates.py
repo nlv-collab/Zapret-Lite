@@ -8,7 +8,7 @@ from source import zapret_lite as core
 
 ORIGIN='https://api.github.com/repos/nlv-collab/Zapret-Lite/'
 BASE='f449b6150cfb7b94f570e85e3709769a6e1cd765'
-APP_VERSION='1.7.13'
+APP_VERSION='1.7.14'
 
 def get(path):
     request=urllib.request.Request(ORIGIN+path,headers={'User-Agent':'ZapretLiteSmooth'})

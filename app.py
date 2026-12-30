@@ -13,6 +13,49 @@ from smooth import storage, updates
 BASE=Path(getattr(sys,'_MEIPASS',Path(__file__).resolve().parent))
 DATA=core.LOCALAPPDATA/'ZapretLiteSmooth'
 TOKEN=secrets.token_urlsafe(32)
+DEFAULT_WINDOW_WIDTH=640
+DEFAULT_WINDOW_HEIGHT=700
+MIN_WINDOW_WIDTH=560
+MIN_WINDOW_HEIGHT=520
+WINDOW_STATE_FILE='window.json'
+
+
+class _WorkRect(ctypes.Structure):
+    _fields_=[('left',ctypes.c_long),('top',ctypes.c_long),('right',ctypes.c_long),('bottom',ctypes.c_long)]
+
+
+def screen_work_area():
+    try:
+        rect=_WorkRect()
+        if ctypes.windll.user32.SystemParametersInfoW(0x0030,0,ctypes.byref(rect),0) and rect.right>rect.left and rect.bottom>rect.top:
+            return rect.right-rect.left, rect.bottom-rect.top
+    except Exception:
+        pass
+    return 1920,1080
+
+
+def clamp_window_size(width,height,work=None):
+    try: width=int(width)
+    except (TypeError,ValueError): width=DEFAULT_WINDOW_WIDTH
+    try: height=int(height)
+    except (TypeError,ValueError): height=DEFAULT_WINDOW_HEIGHT
+    work=work or screen_work_area()
+    max_w=max(MIN_WINDOW_WIDTH,int(work[0])-40)
+    max_h=max(MIN_WINDOW_HEIGHT,int(work[1])-80)
+    return max(MIN_WINDOW_WIDTH,min(width,max_w)),max(MIN_WINDOW_HEIGHT,min(height,max_h))
+
+
+def load_window_state():
+    data=storage.read(DATA/WINDOW_STATE_FILE,{})
+    if not isinstance(data,dict): data={}
+    return clamp_window_size(data.get('width',DEFAULT_WINDOW_WIDTH),data.get('height',DEFAULT_WINDOW_HEIGHT))
+
+
+def save_window_state(width,height):
+    w,h=clamp_window_size(width,height)
+    try: storage.save(DATA/WINDOW_STATE_FILE,{'width':w,'height':h})
+    except OSError: pass
+    return w,h
 
 
 def page():
@@ -106,12 +149,29 @@ def main():
     if not mutex: raise RuntimeError('Закройте другую копию Zapret Lite через трей.')
     import webview
     storage.init(DATA)
+    win_w,win_h=load_window_state()
+    last_size={'width':win_w,'height':win_h}
+    resize_job={'timer':None}
     manager=Controller(root)
     webview.settings['ALLOW_FILE_URLS']=False
     html=page()
-    window=webview.create_window('Zapret Lite • Smooth '+APP_VERSION,html=html,js_api=Bridge(),width=920,height=700,
-                                 min_size=(640,560),background_color='#F9FAFB',text_select=True)
+    window=webview.create_window('Zapret Lite • Smooth '+APP_VERSION,html=html,js_api=Bridge(),width=win_w,height=win_h,
+                                 min_size=(MIN_WINDOW_WIDTH,MIN_WINDOW_HEIGHT),background_color='#F9FAFB',text_select=True)
     window.events.minimized += on_minimized
+
+    def on_resized(width,height):
+        w,h=clamp_window_size(width,height)
+        last_size['width'],last_size['height']=w,h
+        old=resize_job.get('timer')
+        if old:
+            try: old.cancel()
+            except Exception: pass
+        timer=threading.Timer(0.35,lambda: save_window_state(last_size['width'],last_size['height']))
+        timer.daemon=True
+        resize_job['timer']=timer
+        timer.start()
+
+    window.events.resized += on_resized
     tray=None
     def auto_check():
         msg=updates.check()
@@ -140,6 +200,12 @@ def main():
     worker.start()
     try: webview.start(ready,gui='edgechromium',private_mode=True)
     finally:
+        job=resize_job.get('timer')
+        if job:
+            try: job.cancel()
+            except Exception: pass
+        try: save_window_state(last_size['width'],last_size['height'])
+        except Exception: pass
         manager.close()
         if tray:
             try: tray.stop()

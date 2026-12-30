@@ -34,7 +34,7 @@ class Delivery(unittest.TestCase):
             self.assertIn('ядро',updates.check())
             self.assertEqual(get.call_count,2)
     def test_updates_latest(self):
-        with tempfile.TemporaryDirectory() as folder,patch.object(updates,'get',return_value={'tag_name':'v1.7.13'}) as get:
+        with tempfile.TemporaryDirectory() as folder,patch.object(updates,'get',return_value={'tag_name':'v1.7.14'}) as get:
             storage.init(Path(folder))
             self.assertIn('последняя версия',updates.check())
             self.assertEqual(get.call_count,1)
@@ -43,6 +43,13 @@ class Delivery(unittest.TestCase):
             f=Path(folder)/'a.json'
             for i in [3,4,4]: storage.save(f,{'i':i})
             self.assertEqual(storage.read(f.with_suffix('.bak'),{}),{'i':3})
+    def test_window_state(self):
+        with tempfile.TemporaryDirectory() as folder,patch.object(app,'DATA',Path(folder)),patch.object(app,'screen_work_area',return_value=(1920,1080)):
+            self.assertEqual(app.load_window_state(),(640,700))
+            self.assertEqual(app.save_window_state(700,760),(700,760))
+            self.assertEqual(app.load_window_state(),(700,760))
+            self.assertEqual(app.save_window_state(100,100),(560,520))
+            self.assertEqual(app.save_window_state(5000,5000),(1880,1000))
     def test_asset_change(self):
         with tempfile.TemporaryDirectory() as folder:
             d=Path(folder)
