@@ -158,7 +158,22 @@ app.py --selftest, собирает dist\ZapretSmooth\ZapretSmooth.exe (onedir,
 
 make_manifest.py пересчитывает source\files.json — только после намеренных
 изменений ресурсов. Для релиза весь каталог dist\ZapretSmooth пакуется в
-ZIP; исходный код находится в репозитории GitHub.
+ZIP; локально это делает python package_release.py --dist dist\ZapretSmooth.
+
+АВТОМАТИЧЕСКАЯ СБОРКА НА GITHUB
+
+Workflow .github/workflows/build-release.yml запускается на windows-latest
+при отправке тега v* или вручную через Actions → Build and Release → Run
+workflow. Он ставит зависимости, запускает unittest, app.py --selftest,
+node tests\interface.cjs, собирает onedir, проверяет --selftest из
+распакованного ZIP, сохраняет артефакт на 7 дней и публикует релиз:
+
+- для тега v<версия> создаёт или обновляет релиз и прикрепляет
+  Zapret-Smooth-<версия>.zip; заметки берутся из release-notes/v<версия>.md,
+  тег сверяется с APP_VERSION в smooth/updates.py;
+- при ручном запуске с publish = true прикрепляет сборку к существующему
+  релизу текущей версии;
+- без publish только собирает ZIP и загружает артефакт.
 
 
 ЛИЦЕНЗИЯ

@@ -1,0 +1,128 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Прикрепить сборку к релизу текущей версии (тег v<версия> уже существует)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Python 3.12 x64
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: 'x64'
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install -r requirements.txt
+          exit $LASTEXITCODE
+
+      - name: Python tests and selftest
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tests -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python app.py --selftest
+          exit $LASTEXITCODE
+
+      - name: Interface test
+        shell: pwsh
+        run: |
+          node tests/interface.cjs
+          exit $LASTEXITCODE
+
+      - name: Resolve version
+        id: meta
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $tag = $env:GITHUB_REF_NAME
+            $version = $tag.Substring(1)
+          } else {
+            $version = (python package_release.py --version).Trim()
+            if ($LASTEXITCODE -ne 0) { throw 'Не удалось определить версию' }
+            if ('${{ inputs.publish }}' -eq 'true') { $tag = "v$version" } else { $tag = '' }
+          }
+          python package_release.py --check-version "$version"
+          if ($LASTEXITCODE -ne 0) { throw 'Тег не совпадает с версией приложения' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Build onedir application
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m PyInstaller --clean --noconfirm --onedir --windowed --uac-admin --name ZapretSmooth --icon source\app.ico --add-data "interface.html;." --add-data "source\zapret_base;source\zapret_base" --add-data "source\templates;source\templates" --add-data "source\app.ico;source" --add-data "source\files.json;source" --collect-all webview --collect-submodules pystray --hidden-import=webview.platforms.edgechromium --hidden-import=webview.platforms.winforms app.py
+          if ($LASTEXITCODE -ne 0) { throw "PyInstaller завершился с кодом $LASTEXITCODE" }
+          Copy-Item README.md,README.txt,START.txt,LICENSE dist\ZapretSmooth -Force
+          Copy-Item screenshots dist\ZapretSmooth\screenshots -Recurse -Force
+
+      - name: Package release ZIP
+        shell: pwsh
+        run: |
+          python package_release.py --dist "dist\ZapretSmooth" --output "dist\Zapret-Smooth-${{ steps.meta.outputs.version }}.zip"
+          if ($LASTEXITCODE -ne 0) { throw 'Ошибка упаковки ZIP' }
+
+      - name: Frozen selftest from ZIP
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'zip-check'
+          if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
+          Expand-Archive -Path "dist\Zapret-Smooth-$env:VERSION.zip" -DestinationPath $dir
+          $p = Start-Process -FilePath (Join-Path $dir 'ZapretSmooth.exe') -ArgumentList '--selftest' -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "Selftest из ZIP завершился с кодом $($p.ExitCode)" }
+
+      - name: Upload ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Zapret-Smooth-${{ steps.meta.outputs.version }}
+          path: dist/Zapret-Smooth-${{ steps.meta.outputs.version }}.zip
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Publish GitHub release
+        if: steps.meta.outputs.tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if (Get-Variable PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
+            $PSNativeCommandUseErrorActionPreference = $false
+          }
+          $zip = "dist\Zapret-Smooth-$env:VERSION.zip"
+          $notes = "release-notes\$env:TAG.md"
+          if (-not (Test-Path $notes)) { throw "Не найден файл заметок $notes" }
+          if (-not (Test-Path $zip)) { throw "Не найден архив $zip" }
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $env:TAG $zip --title "Zapret Lite Smooth $env:VERSION" --notes-file $notes --latest --target $env:GITHUB_SHA
+          } else {
+            gh release upload $env:TAG $zip --clobber
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Не удалось опубликовать релиз $env:TAG" }
+          exit 0
