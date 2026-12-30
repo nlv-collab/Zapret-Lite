@@ -13,6 +13,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 
+# Консоль GitHub Actions на английской Windows использует cp1252.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 
 def app_version() -> str:
     text = (ROOT / "smooth" / "updates.py").read_text(encoding="utf8")
