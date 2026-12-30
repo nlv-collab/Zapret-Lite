@@ -43,6 +43,20 @@ def hide_when_tray_ready(timeout=4.0):
     threading.Thread(target=worker,daemon=True,name='ZapretLiteTrayHide').start()
 
 
+def show_from_tray():
+    """Возвращает окно из трея, в том числе если оно было свёрнуто."""
+    try: window.restore()
+    except Exception: pass
+    try: window.show()
+    except Exception: pass
+
+
+def on_minimized():
+    """Кнопка сворачивания окна Windows прячет приложение в трей."""
+    if manager.closed.is_set(): return
+    if tray: hide_when_tray_ready(timeout=1.5)
+
+
 class Bridge:
     def state(self,token):
         if token!=TOKEN: raise PermissionError()
@@ -98,6 +112,7 @@ def main():
     html=page()
     window=webview.create_window('Zapret Lite • Smooth '+APP_VERSION,html=html,js_api=Bridge(),width=990,height=810,
                                  min_size=(640,620),background_color='#F3F5FA',text_select=True)
+    window.events.minimized += on_minimized
     tray=None
     def auto_check():
         msg=updates.check()
@@ -113,7 +128,7 @@ def main():
                 from pystray import Icon, Menu, MenuItem
                 from PIL import Image
                 tray=Icon('ZapretLiteSmooth',Image.open(root/'app.ico'),'Zapret Lite Smooth '+APP_VERSION,
-                          Menu(MenuItem('Открыть',lambda: window.show(),default=True),
+                          Menu(MenuItem('Открыть',show_from_tray,default=True),
                                MenuItem('Остановить',lambda:manager.submit('stop')),
                                MenuItem('Выход',lambda:window.destroy())))
                 tray.run_detached()
