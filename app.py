@@ -108,11 +108,7 @@ def show_from_tray():
             except Exception: pass
     except Exception:
         pass
-    try:
-        window.on_top=True
-        window.on_top=False
-    except Exception:
-        pass
+
 
 
 def on_minimized():
